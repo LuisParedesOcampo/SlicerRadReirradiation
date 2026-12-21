@@ -2259,6 +2259,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.addObserver(plotChartNode, vtk.vtkCommand.ModifiedEvent, self._onDvhChartModified)
 
         self.applyDvhLegendStyle()
+        self._installDvhWheelZoom()
 
         if dosis_max_global > dosis_limite_eje:
             slicer.util.showStatusMessage(
@@ -2338,6 +2339,69 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             chart_node.SetXAxisRange(nx0, nx1)
             chart_node.SetYAxisRange(ny0, ny1)
             chart_node.EndModify(wasModified)
+
+    def _installDvhWheelZoom(self):
+        """Sustituye el zoom de rueda nativo (que pelea con los límites) por uno propio."""
+        plot_view = self._getDvhPlotView()
+        if plot_view is None:
+            return
+        if getattr(self, '_dvh_wheel_view', None) is plot_view:
+            return
+        try:
+            if getattr(self, '_dvh_wheel_filter', None) is None:
+                self._dvh_wheel_filter = _DvhWheelZoomFilter(self)
+            plot_view.installEventFilter(self._dvh_wheel_filter)
+            self._dvh_wheel_view = plot_view
+        except Exception as e:
+            logging.warning(f"Could not install DVH wheel zoom: {e}")
+
+    def _onDvhWheel(self, event):
+        """Zoom de rueda centrado en el cursor, acotado a [0, límite] en ambos ejes.
+        Devuelve True si el evento fue atendido (se bloquea el zoom nativo de VTK)."""
+        chart_node = getattr(self, '_dvh_chart_node', None)
+        plot_view = getattr(self, '_dvh_wheel_view', None)
+        if chart_node is None or plot_view is None or not slicer.mrmlScene.IsNodePresent(chart_node):
+            return False
+
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return True
+        factor = 0.85 ** (delta / 120.0)  # rueda hacia adelante = acercar
+
+        # Posición del cursor como fracción del área de las curvas (0 = izquierda/abajo, 1 = derecha/arriba)
+        fx, fy = 0.5, 0.5
+        try:
+            pos = event.pos() if hasattr(event, 'pos') else event.position().toPoint()
+            dpr = plot_view.devicePixelRatioF() if hasattr(plot_view, 'devicePixelRatioF') else 1.0
+            chart = plot_view.chart()
+            p1 = chart.GetPoint1()
+            p2 = chart.GetPoint2()
+            px = pos.x() * dpr
+            py = (plot_view.height - pos.y()) * dpr
+            if p2[0] > p1[0] and p2[1] > p1[1]:
+                fx = min(1.0, max(0.0, (px - p1[0]) / float(p2[0] - p1[0])))
+                fy = min(1.0, max(0.0, (py - p1[1]) / float(p2[1] - p1[1])))
+        except Exception:
+            pass
+
+        def zoom(r0, r1, frac, limit, min_width):
+            width = r1 - r0
+            anchor = r0 + frac * width
+            new_width = min(limit, max(min_width, width * factor))
+            return self._clampRange(anchor - frac * new_width, anchor - frac * new_width + new_width, limit)
+
+        x0, x1 = chart_node.GetXAxisRange()
+        y0, y1 = chart_node.GetYAxisRange()
+        nx0, nx1 = zoom(x0, x1, fx, self._dvh_x_limit, 0.5)
+        ny0, ny1 = zoom(y0, y1, fy, self._dvh_y_limit, self._dvh_y_limit * 0.01)
+
+        wasModified = chart_node.StartModify()
+        chart_node.SetXAxisRangeAuto(False)
+        chart_node.SetYAxisRangeAuto(False)
+        chart_node.SetXAxisRange(nx0, nx1)
+        chart_node.SetYAxisRange(ny0, ny1)
+        chart_node.EndModify(wasModified)
+        return True
 
     def _setDvhXRange(self, x_max):
         chart_node = getattr(self, '_dvh_chart_node', None)
@@ -3542,6 +3606,23 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
         display_node.SetApplyThreshold(1)
         display_node.SetLowerThreshold(dosis_min)
         display_node.SetUpperThreshold(dosis_max if hide_above else max(dosis_absoluta_max, dosis_max))
+
+
+class _DvhWheelZoomFilter(qt.QObject):
+    """Intercepta la rueda del ratón en la vista del DVH para usar un zoom acotado."""
+
+    def __init__(self, widget):
+        qt.QObject.__init__(self)
+        self._widget = widget
+
+    def eventFilter(self, obj, event):
+        if event.type() == qt.QEvent.Wheel:
+            try:
+                return bool(self._widget._onDvhWheel(event))
+            except Exception as e:
+                logging.warning(f"DVH wheel zoom error: {e}")
+                return False
+        return False
 
 
 # ==========================================================
