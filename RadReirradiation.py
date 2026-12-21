@@ -456,25 +456,25 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         structuresFormLayout.addRow("Select Structures set: ", self.rtstruct_selector)
 
-        # --- CONTENEDOR HORIZONTAL PARA LOS BOTONES ---
-        visibilityButtonsLayout = qt.QHBoxLayout()
-
-        # Botón Mostrar Todo (Verde para acción positiva)
-        self.show_all_button = qt.QPushButton("Show All Structures")
-        self.show_all_button.setStyleSheet("background-color: #27ae60; color: white; padding: 5px;")
-        visibilityButtonsLayout.addWidget(self.show_all_button)
-
-        # Botón Ocultar Todo (Azul oscuro para contraste)
-        self.hide_all_button = qt.QPushButton("Hide All Structures")
-        self.hide_all_button.setStyleSheet("background-color: #34495e; color: white; padding: 5px;")
-        visibilityButtonsLayout.addWidget(self.hide_all_button)
-
-        # Agregar el contenedor horizontal al layout principal
-        structuresFormLayout.addRow(visibilityButtonsLayout)
-
-        # Conectar los botones a sus respectivas funciones
-        self.show_all_button.connect('clicked(bool)', self.onShowAllStructures)
-        self.hide_all_button.connect('clicked(bool)', self.onHideAllStructures)
+        # --- VISIBILITY BUTTONS: one row per structure set and one for both ---
+        visibilityLayout = qt.QGridLayout()
+        self.visibility_buttons = []
+        for row, (label, name, handler) in enumerate((
+                ("RT1 (Previous):", "RT1", self.onSetPreviousStructuresVisible),
+                ("RT2 (Current):", "RT2", self.onSetCurrentStructuresVisible),
+                ("Both sets:", "All", self.onSetAllStructuresVisible))):
+            visibilityLayout.addWidget(qt.QLabel(label), row, 0)
+            for column, (action, color, visible) in enumerate((("Show", "#27ae60", True), ("Hide", "#34495e", False))):
+                button = qt.QPushButton(f"{action} {name} Structures")
+                button.setStyleSheet(f"background-color: {color}; color: white; padding: 5px;")
+                button.setToolTip("Only visible structures are included in the roles table, the metrics and the DVH.")
+                button.connect('clicked(bool)',
+                               lambda checked=False, handler=handler, visible=visible: handler(visible))
+                visibilityLayout.addWidget(button, row, column + 1)
+                self.visibility_buttons.append(button)
+        visibilityLayout.setColumnStretch(1, 1)
+        visibilityLayout.setColumnStretch(2, 1)
+        structuresFormLayout.addRow(visibilityLayout)
 
         # 2. Inyectar la Tabla Nativa de Segmentos de Slicer
         self.segments_table = slicer.qMRMLSegmentsTableView()
@@ -1527,8 +1527,10 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def onCenterButtonClicked(self):
 
-        self.onHideAllStructures()
-        slicer.util.showStatusMessage("Structures Hidden for a clean start.")
+        # A normal DICOM load brings every structure of the RTSTRUCT, so they are hidden for a clean start.
+        # With Fast Load the user already chose the structures, so their visibility is kept.
+        self._setStructuresVisible(
+            [n for n in slicer.util.getNodesByClass("vtkMRMLSegmentationNode") if not self._isFastLoaded(n)], False)
         # SEGURIDAD: Limpiar interfaz ANTES de hacer cualquier cálculo
         self.resetResultsDisplay()
 
@@ -1604,6 +1606,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
             self.updateManualTransform(0, 0, 0)
             moving_ct.SetAndObserveTransformNodeID(self.manual_transform_node.GetID())
+            self._attachPreviousStructuresToManualAlignment()
 
             slicer.util.setSliceViewerLayers(background=fixed_ct, foreground=moving_ct, foregroundOpacity=0.5)
             slicer.modules.markups.logic().JumpSlicesToLocation(cf[0], cf[1], cf[2], True)
@@ -2092,7 +2095,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     display_node.SetVisibility2DFill(False)
                     display_node.SetVisibility2DOutline(True)
                     display_node.SetSliceIntersectionThickness(3)
-                    slicer.util.showStatusMessage("Showing Registered Moving Structures (Outline)")
+                    slicer.util.showStatusMessage("Showing Previous Structures (Outline)")
                 else:
                     # Opción B: No tiene transformación (Es RS CURRENT fija)
                     # Le damos el aspecto clínico estándar de Slicer (relleno transparente)
@@ -2106,35 +2109,51 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             # Si se selecciona "None", vaciamos la tabla
             self.segments_table.setSegmentationNode(None)
 
-    def onShowAllStructures(self):
-        slicer.util.showStatusMessage("Showing all structures...")
-        slicer.app.processEvents()
-
-        segmentation_nodes = slicer.util.getNodesByClass("vtkMRMLSegmentationNode")
+    def _setStructuresVisible(self, segmentation_nodes, visible):
         for node in segmentation_nodes:
             display_node = node.GetDisplayNode()
             if display_node:
-                # 1. Mantiene el contenedor padre encendido
+                # The parent node stays on (the segments table needs it); only the segments change
                 display_node.SetVisibility(True)
-                # 2. Enciende absolutamente todos los segmentos
-                display_node.SetAllSegmentsVisibility(True)
+                display_node.SetAllSegmentsVisibility(visible)
 
-        slicer.util.showStatusMessage("All structures are now visible")
+    def onSetAllStructuresVisible(self, visible):
+        self._setStructuresVisible(slicer.util.getNodesByClass("vtkMRMLSegmentationNode"), visible)
+        slicer.util.showStatusMessage(f"All structures are now {'visible' if visible else 'hidden'}")
 
-    def onHideAllStructures(self):
-        slicer.util.showStatusMessage("Hiding all structures...")
-        slicer.app.processEvents()
+    def onSetPreviousStructuresVisible(self, visible):
+        self._setStructureSetVisible(self.moving_rtstruct_selector.currentNode(), "RT1 (Previous)", visible)
 
-        segmentation_nodes = slicer.util.getNodesByClass("vtkMRMLSegmentationNode")
-        for node in segmentation_nodes:
-            display_node = node.GetDisplayNode()
-            if display_node:
-                # 1. Mantiene el contenedor padre encendido (vital para la tabla)
-                display_node.SetVisibility(True)
-                # 2. Apaga absolutamente todos los segmentos
-                display_node.SetAllSegmentsVisibility(False)
+    def onSetCurrentStructuresVisible(self, visible):
+        self._setStructureSetVisible(self.fixed_rtstruct_selector.currentNode(), "RT2 (Current)", visible)
 
-        slicer.util.showStatusMessage("All structures are now hidden")
+    def _setStructureSetVisible(self, node, label, visible):
+        if not node:
+            slicer.util.warningDisplay(f"No structure set is assigned to {label} in Panel 1.",
+                                       windowTitle="Structures Visualization")
+            return
+        self._setStructuresVisible([node], visible)
+        slicer.util.showStatusMessage(f"{label} structures are now {'visible' if visible else 'hidden'}")
+
+    def _isFastLoaded(self, segmentation_node):
+        return bool(segmentation_node.GetAttribute(self.logic.STRUCT_UID_ATTRIBUTE))
+
+    def _applyPreviousStructuresStyle(self, display_node):
+        """Hollow, thick contours that tell RT1 structures apart from RT2 ones."""
+        display_node.SetVisibility2DFill(False)
+        display_node.SetVisibility2DOutline(True)
+        display_node.SetSliceIntersectionThickness(3)
+
+    def _attachPreviousStructuresToManualAlignment(self):
+        """Moves the RT1 structures together with the RT1 CT during pre-alignment.
+        Registered structures are left untouched: they must stay consistent with the resampled dose."""
+        node = self.moving_rtstruct_selector.currentNode()
+        if (not node or node == self.fixed_rtstruct_selector.currentNode() or not self._isFastLoaded(node)
+                or node.GetName().endswith("_REGISTERED")):
+            return
+        node.SetAndObserveTransformNodeID(self.manual_transform_node.GetID())
+        if node.GetDisplayNode():
+            self._applyPreviousStructuresStyle(node.GetDisplayNode())
 
     def autoSelectLatestRTStruct(self):
         """

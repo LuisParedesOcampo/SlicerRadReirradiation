@@ -215,7 +215,7 @@ Since TPS exports often generate generic names (In this example, the RTDOSE file
 **3. Panel 2: Pre-Alignment, Image Registration and Dose Resample**
 
 Before computing any biological dose, both CTs must be spatially aligned. Click the "Auto-Center CTs" button. This will automatically match the mathematical centers of both image sets, providing an excellent starting point.
-At this point, if all the structres are visible it is recommended to hide the structures to better visualize the Pre-Aligment and image Registration results. To do this, use module 2 (Structures visualization), and press the "Hide all structures" button.
+Structures loaded with **Fast Load** stay visible, and the previous (RT1) ones move together with the previous CT during the pre-alignment. Structures loaded from the DICOM browser are hidden automatically, because the whole structure set is loaded. Use the show/hide buttons of Panel 3 (Structures Visualization) to change this at any time.
 
 <img width="1797" height="918" alt="Autecenter2" src="https://github.com/user-attachments/assets/de742b8b-8095-44eb-a648-d5f61388c0ad" />
 
@@ -253,6 +253,8 @@ After the registration is complete, it is highly recommended to perform a visual
 Once the image registration and dose resampling are complete, it is time to define the specific structures you want to evaluate for the re-irradiation summation.
 Visualizing the Target Structures:
 Navigate to Module 3 (Structures Visualization). You can choose to use either the Previous or the Current Structure Set (RTSTRUCT) from the dropdown menu. Expand the list and toggle the "eye" icon (visibility) ON only for the specific structures you wish to include in the dosimetric analysis (e.g., PTVs and critical OARs). The algorithm will solely process the structures that are visible in the scene.
+
+The **Show / Hide** buttons act on the previous set (RT1), the current set (RT2) or both sets at once.
 
 Click **Generate / Update Biological Roles Table**.
 For every visible structure, you must configure:
