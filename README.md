@@ -6,36 +6,37 @@
 
 <img width="1919" height="701" alt="image" src="https://github.com/user-attachments/assets/8ca2476f-8099-419e-a42c-a3b2d6cb43af" />
 
-## 🚀 What's New in Version 2.0 (Clinical Workflow Update)
+## 🆕 What's New in Version 3.1 (Visualization & Workflow Update)
 
-### 1. Automated TPS DICOM Export (Eclipse Ready)
-* **Seamless Export:** Export your accumulated EQD2 dose directly back to commercial TPS environments (like Varian Eclipse). The algorithm automatically traces the original DICOM metadata, generates a "shadow" RTPLAN, and bundles the original RTSTRUCT to ensure 100% compatibility upon import, bypassing standard TPS dose-lock restrictions.
+Version 3.1 focuses on dose visualization, DVH usability (especially for brachytherapy) and a cleaner patient-loading workflow.
 
-### 2. Native Clinical PDF Reporting
-* **One-Click Documentation:** Generate comprehensive, print-ready PDF clinical reports directly within Slicer. The report automatically extracts patient metadata (Name, ID) from the DICOM hierarchy and logs all registration parameters, biological roles, temporal recovery factors, and cumulative dosimetric metrics (DMax, DMean) for legal and clinical traceability.
+- **Interactive EQD2 Dose Colorwash (Eclipse-style):** New *Dose Colorwash (Summed EQD2)* controls right below the *Calculate Cumulative EQD2 Dose* button: a min/max dose range slider (Gy), opacity slider and an option to hide dose above the maximum instead of saturating it in red. Quick presets: **Auto**, **% of Rx** (editable, default 10–110% of the reference dose) and **Brachy** (20–200% of Rx, hot spots hidden). Restores contrast both in external beam plans (no more "all red") and in brachytherapy (hot spots no longer wash out the scale).
+- **Brachytherapy-ready DVH:** The dose axis is limited to the D0.1% of the hottest structure (+20%), so near-source voxels with thousands of Gy no longer flatten the curves. Curves are no longer truncated artificially and are built with 0.1 Gy resolution.
+- **Bounded DVH navigation:** Zoom and pan stay within [0, dose limit] × [0, volume limit]; the plot never drifts into empty negative space. Mouse-wheel zoom is centered on the cursor and reverses exactly. New **Clinical Zoom** and **Full Dose Range** buttons.
+- **DVH legend outside the plot:** The legend is placed on the right side, outside the curves, with font size adapted to the number of structures (options: right side, inside, hidden).
+- **Reliable DVH tooltips:** Dose/volume values now appear when hovering any part of a curve, including steep fall-offs.
+- **Smart DICOM Loader fix:** With 3 or more studies, choosing the RT1/RT2 dates in the *Multiple Studies Detected* dialog now loads the data correctly (it previously did nothing). A warning is shown if the RT1 date is later than RT2.
+- **New Analysis (Clear All Data):** New button in Panel 1 that clears the whole scene, frees memory and resets every panel before loading a new patient. Panels also reset on *File > Close Scene*. If several patients are loaded, Auto-match and Manual-match offer to remove the other patients and previous results.
 
-### 3. Smart DICOM Fraction Auto-Detection
-* **Silent Metadata Tracking:** The module now utilizes advanced hierarchical attribute tracking to automatically locate the source `RTPLAN` of any selected `RTDOSE`. It silently extracts and populates the exact number of planned fractions, eliminating manual entry and reducing human error. 
+## 🚀 What's New in Version 3.0 (Major Clinical Update)
 
-### 4. Structure-Specific Biological Roles & Dual Alpha/Beta (α/β)
-* **Interactive Roles Table:** A new Biological Configuration panel allows users to dynamically assign 'Tumor' or 'OAR' (Organ At Risk) roles to each visible structure.
-* **Simultaneous Dual α/β Calculation:** Compute EQD2/BED using two distinct α/β ratios simultaneously in a single run, eliminating repetitive workflows when evaluating both tumor control and late tissue toxicity.
+Version 3.0 represents a massive structural and clinical refactoring, upgrading the core algorithm to a true voxel-based radiobiology engine and introducing full support for sequential boost treatments.
 
-### 5. Advanced Manual Registration & Smart Algorithm Bypass
-* **Full 6-DOF Manual Control:** Precise translational (X, Y, Z) and rotational (Pitch, Roll, Yaw) sliders for perfect manual image alignment, equipped with a smart memory cache to ensure smooth rotations without origin-shift artifacts.
+-  **Voxel-Based Radiobiology Engine:** Upgraded the core mathematical engine to calculate EQD2 and BED on a strict voxel-by-voxel basis.
+- **Structure-Specific Parameters:** Alpha/beta (α/β) ratios and tissue recovery parameters can now be independently assigned per anatomical structure. Overlap conflicts between Target and OAR structures are automatically resolved using user-defined clinical priorities.
+- **Sequential Boost Integration:** Full clinical support for sequential boost plans. The system features automated geometric resampling for boost volumes with a built-in fail-safe dose selector to prevent base/boost assignment errors.
+- **Smart DICOM Loader:** The data import module now offers intelligent date-based automatic matching alongside a new "Manual Override" mode for complex datasets or single-day exports. It dynamically displays patient names and dates in the headers.
+- **Clinical Workflow UI:** The user interface has been entirely reorganized into 4 sequential panels that strictly mirror the medical physics clinical workflow.
+- **Advanced Clinical PDF Reports:** PDF generation dynamically extracts DICOM study dates, calculates the exact elapsed time between treatments, and seamlessly integrates sequential boost plan metrics for legal and clinical traceability.
 
-## Features 🚀
-* **Smart UI & Automation:** The module intelligently auto-selects aligned volumes and retrieves fraction data directly from the DICOM database.
-* **Absolute & Relative DVH:** Toggle between Relative Volume (%) and Absolute Volume (cc) directly on the generated Dose-Volume Histogram.
-* **Image Registration Wrapper:** Automated Rigid, Affine and Deformable (B-Spline) registration workflows using the BRAINSFit engine.
-* **Auto-Resampling Dose Engine:** Automatically resamples the moving dose grid to perfectly match the reference geometry, preventing matrix dimension errors.
-* **Time-Corrected Radiobiology:** Full support for standard LQ model (BED and EQD2) with temporal recovery factors (0 to 6+ months) for accurate reirradiation assessment.
-* **Voxel-by-Voxel Processing:** Operates directly on DICOM RTDOSE arrays using NumPy for high-performance biological conversion.
-* **"Eclipse-Style" Dose Wash:** Custom dynamic color map transition (Dark Blue to Red) with a 2 Gy threshold and 40% opacity.
-* **Clinical Safety First:** Automated UI resets and dynamic control locking ensure data integrity if configuration parameters are changed post-calculation.
-* **Dosimetric Analysis:** Metrics table (Dmax, Dmean) synchronized with structure visibility.
-*  **DVH Generation:** Generation of interactive DVH curves within the Slicer.
-* **Hybrid Image Registration:** Choose between fully automatic Rigid/Deformable registration (powered by BRAINSFit) or highly precise Manual Alignment with 6 Degrees of Freedom (Translational & Rotational).
+## ✨ Key Features
+
+- **Hybrid Image Registration:** Choose between fully automatic Rigid, Affine, and Deformable (B-Spline) registration workflows (powered by BRAINSFit) or highly precise Manual Alignment with 6 Degrees of Freedom (Translational & Rotational).
+- **Auto-Resampling Dose Engine:** Automatically resamples the moving dose grids (both Base and Boost plans) to perfectly match the reference geometry, preventing matrix dimension errors.
+- **Absolute & Relative DVH:** Toggle between Relative Volume (%) and Absolute Volume (cc) directly on the generated Dose-Volume Histogram.
+- **"Eclipse-Style" Dose Wash:** Custom color map (Dark Blue to Red) over the native CT, with interactive range, opacity and presets (Auto, % of Rx, Brachy).
+- **Brachytherapy-Ready DVH:** Bounded zoom, legend outside the plot, clinical zoom and hover tooltips, robust to near-source hot spots.
+- **Automated TPS DICOM Export (Eclipse Ready):** Export your accumulated EQD2 dose directly back to commercial TPS environments. The algorithm traces the original DICOM metadata, generates a "shadow" RTPLAN, and bundles the original RTSTRUCT to ensure 100% compatibility upon import.
 
 ## 📚 Scientific Foundation and References
 The development of RadReirradiation is based on international standards for reporting and accumulating biological doses.
@@ -109,7 +110,7 @@ covering the full reirradiation analysis workflow:
 > α/β = 10 Gy (tumor) without repeating the image 
 > registration — just change the parameter and click Calculate.
 
-## Step-by-step tutorial (v2.0)🛠️
+## Step-by-step tutorial (v3.1)🛠️
 
 
 **1. Data Preparation: From TPS to 3D Slicer**
@@ -119,10 +120,10 @@ To perform an accurate re-irradiation analysis, you must export two complete dat
 <img width="679" height="266" alt="0" src="https://github.com/user-attachments/assets/4493ec9f-dac8-485c-b845-ac161f34d67d" />
 
 Export Requirements (from your TPS):
-* CT Images (CT)
-* RT Doses (RD)
-* RT Structure Sets (RS)
-* Optional but recommended: RT Plans (RP)
+- CT Images (CT)
+- RT Doses (RD) *(Include Sequential Boost Doses if applicable)*
+- RT Structure Sets (RS)
+- RT Plan (RP)
 
 <img width="1182" height="581" alt="1" src="https://github.com/user-attachments/assets/4051c8e3-1dba-4cd6-8d44-8b48f292e470" />
 
@@ -130,27 +131,20 @@ Succesfull exportation of the previous treatmet, repeat the same steps for the c
 
 <img width="1187" height="577" alt="2" src="https://github.com/user-attachments/assets/35867a76-7435-4e8c-b387-591fc5b4e4d0" />
 
-
 **Importing into 3D Slicer:**
 
 Ensure you have the SlicerRT extension installed. It is a mandatory requirement to read and process Radiotherapy DICOM files. Drag and drop your exported DICOM folders into the 3D Slicer application or use the native DICOM Browser and click on Examine button.
 
 <img width="1202" height="772" alt="3" src="https://github.com/user-attachments/assets/c8e57085-13bf-4b7d-af89-d7e2dae9fa4e" />
 
-Once the DICOM files are loaded only check the TAC, RD and RS of the previous and current treatmets, click on Load button. RP is optional; it is not used in this version but will be used in future developments. 
+Once the DICOM files are loaded only check the TAC, RD and RS of the previous and current treatmets, click on Load button. Is not necessary load the the RP plans (the algorithm extracts the number of fractions from RP Plans without the need to load them). 
 <img width="1915" height="1006" alt="LOAD DATA" src="https://github.com/user-attachments/assets/f5d0f31f-3503-4d56-af19-47d86d661bb8" />
  
-Crucial Steps: When the DICOM import window appears, ensure the "eye" icon next to your RT Structures is toggled ON (visible). If this icon is closed, the structures will not be loaded into the scene and the DVH cannot be evaluated.
-
-Data Organization Tip:
-Since TPS exports often generate generic names (In this example, the RTDOSE files in both treatmets have the same name), it is highly recommended to rename your loaded volumes immediately (e.g., rename them to CT_Previous, CT_Current, Dose_Previous, Dose_Current). This will prevent confusion when assigning volumes in the RadReirradiation module.
-<img width="1881" height="984" alt="6" src="https://github.com/user-attachments/assets/fe9bea1a-5ed5-43a5-8bde-c243d972ddac" />
-<img width="1130" height="285" alt="7" src="https://github.com/user-attachments/assets/58de03d2-7cf9-46bb-9243-8ed392857d68" />
-
+Crucial Steps: When the DICOM import window appears, ensure the "eye" icon next to your RT Structures is toggled ON (visible). If this icon is closed, the structures will not be loaded into the scene and the Biological Role and DVH cannot be evaluated.
 
 **2. Launching RadReirradiation**
 
-Once your DICOM data is properly imported and organized in 3D Slicer, it is time to load it into the extension to coregister the previous treatment with the current patient anatomy.
+Once your DICOM data is properly imported and organized in 3D Slicer, it is time to load it into the Radreirradiation extension.
 
 Launching the Module:
 
@@ -159,19 +153,37 @@ Launching the Module:
 
 <img width="892" height="792" alt="Launch radreirradiation" src="https://github.com/user-attachments/assets/ec05b60a-cbfc-47c1-ac00-4a78673e0f7f" />
 
-
-
 **RadReirradiation**  has 4 important modules, which are:
 
-1. Load Reirradiation data and image registration with Dose resample.
-2. Structures visualization and Biolgical Role (important for the DVH analysis).
-3. Reirradiation calculation settings.
-4. Metrics an DVH results.
+1. Load Reirradiation data.
+2. Image registration with Dose resample.
+3. Structures visualization and Biolgical configurations and EQD2 calculation
+4. EQD2 Metrics, DVH Analysis, PDF Report and Export Dicom.
      
-<img width="522" height="492" alt="modulos" src="https://github.com/user-attachments/assets/11b8481e-085e-4deb-89d7-4a32fb99f6c7" />
+<img width="709" height="414" alt="MODULOS" src="https://github.com/user-attachments/assets/16c53463-0b2f-40e5-925b-52c087180354" />
 
+**2. Panel 1: Load Reirradiation Data**
 
+Launch the **RadReirradiation** module. If data from a previous analysis is still loaded, click **New Analysis (Clear All Data)** first: it clears the scene, frees memory and resets every panel. Then load the new patient from the DICOM browser.
+
+Use the **Load Data: Auto-match (by date)** button to automatically scan the DICOM database, identify the loaded patient, and assign the correct CTs, Doses, and RTSTRUCTs based on chronological order. 
+- If multiple treatment dates are detected, a dialog will prompt you to select the dates to compare (RT1 = previous, RT2 = current). A warning appears if the RT1 date is later than RT2.
+- If more than one patient is loaded, after choosing the patient you will be offered to remove the others (and previous results) from the scene.
+- If your TPS exported the data on the exact same date, use the **Manual-match** button to bypass the strict date filter.
+- **Sequential Boosts:** If either plan includes a boost, check the *Add Sequential Boost* box. A fail-safe mechanism ensures you manually assign the Base Dose and Boost Dose to prevent clinical swapping errors.
+  
+<img width="638" height="535" alt="LOAD DATA" src="https://github.com/user-attachments/assets/245f0880-b254-454f-8c92-274c16ab7b7d" />
+
+While the **Auto-match (by date)** algorithm is designed to handle 95% of standard clinical workflows, the **Manual-match** mode acts as a critical fail-safe. It temporarily removes the strict DICOM chronological filters, allowing the medical physicist to freely assign any loaded volume to any specific role.
+
+**When to use Manual-match:**
+- **Auto-match Failure or Misassignment:** If the algorithm fails to group the CT, RTDOSE, and RTSTRUCT correctly due to missing, corrupted, or anonymized DICOM metadata (e.g., stripped `StudyDate` tags).
+- **Same-Day Consolidations:** When the Treatment Planning System (TPS) exports both the historical dose and the current plan under the exact same date and timestamp, making chronological sorting impossible.
+- **Complex Multi-Plan Scenarios:** When dealing with multiple sum plans, composite doses, or comparative evaluations where the user needs absolute, granular control over which specific dose matrix is assigned to RT1 (Previous) or RT2 (Current).
+- **External Data Imports:** When importing imaging or dose matrices from third-party software (like synthetic CTs or external Monte Carlo dose engines) that do not conform to standard TPS DICOM hierarchy trees.
 **Assigning Volumes:**
+  
+<img width="635" height="539" alt="manual load" src="https://github.com/user-attachments/assets/7939ab9b-5ee4-4270-b10c-4eb5137d95fd" />
 
 In the Data Selection panel, carefully assign your loaded volumes to their corresponding roles:
 * Moving CT / Previous CT: The historical anatomy that needs to be registered.
@@ -181,10 +193,13 @@ In the Data Selection panel, carefully assign your loaded volumes to their corre
 * RTDOSE Current/planned Treatment.
 * RTSTRUCT : Structures from the current treatment
 
-<img width="502" height="253" alt="ASIGNACION" src="https://github.com/user-attachments/assets/49747c39-dea2-4050-9cce-5fad4eee3d02" />
+**Data Organization Tip for Manual-match:**
+Since TPS exports often generate generic names (In this example, the RTDOSE files in both treatmets have the same name), it is highly recommended to rename your loaded volumes immediately (e.g., rename them to CT_Previous, CT_Current, Dose_Previous, Dose_Current). This will prevent confusion when assigning volumes in the RadReirradiation module.
+<img width="1881" height="984" alt="6" src="https://github.com/user-attachments/assets/fe9bea1a-5ed5-43a5-8bde-c243d972ddac" />
+<img width="1130" height="285" alt="7" src="https://github.com/user-attachments/assets/58de03d2-7cf9-46bb-9243-8ed392857d68" />
 
 
-**Pre-Alignment and Image Registration with Dose resample:**
+**3. Panel 2: Pre-Alignment, Image Registration and Dose Resample**
 
 Before computing any biological dose, both CTs must be spatially aligned. Click the "Auto-Center CTs" button. This will automatically match the mathematical centers of both image sets, providing an excellent starting point.
 At this point, if all the structres are visible it is recommended to hide the structures to better visualize the Pre-Aligment and image Registration results. To do this, use module 2 (Structures visualization), and press the "Hide all structures" button.
@@ -220,71 +235,60 @@ After the registration is complete, it is highly recommended to perform a visual
 <img width="1886" height="873" alt="registration succesfull" src="https://github.com/user-attachments/assets/efbce12f-1568-4fa5-a7a7-97b9d5ff63ac" />
 
 
-**Structure Selection and Biological Role Assignment**
+**4. Panel 3: Structures Visualization, Biological Configuration and EQD2 Calculations**
 
 Once the image registration and dose resampling are complete, it is time to define the specific structures you want to evaluate for the re-irradiation summation.
 Visualizing the Target Structures:
-Navigate to Module 2 (Structures Visualization). You can choose to use either the Previous or the Current Structure Set (RTSTRUCT) from the dropdown menu. Expand the list and toggle the "eye" icon (visibility) ON only for the specific structures you wish to include in the dosimetric analysis (e.g., PTVs and critical OARs). The algorithm will solely process the structures that are visible in the scene.
+Navigate to Module 3 (Structures Visualization). You can choose to use either the Previous or the Current Structure Set (RTSTRUCT) from the dropdown menu. Expand the list and toggle the "eye" icon (visibility) ON only for the specific structures you wish to include in the dosimetric analysis (e.g., PTVs and critical OARs). The algorithm will solely process the structures that are visible in the scene.
 
-<img width="1910" height="936" alt="biological role2" src="https://github.com/user-attachments/assets/c84ab529-6ec4-477d-8a0c-fd54de6e7c99" />
+Click **Generate / Update Biological Roles Table**.
+For every visible structure, you must configure:
+- **Role & Priority (Tumor vs. OAR):** Dictates how overlapping voxels between targets and healthy tissues are mathematically resolved.
+- **Alpha/Beta (α/β) Ratio:** Specify the exact ratio for each structure.
+- **Recovery %:** Apply a time-discount factor (0% to 100%) for healthy tissues based on the elapsed time between treatments.
+- **Overlap Priority:** In clinical scenarios where a Target volume and an OAR overlap, you must dictate how those intersecting voxels are mathematically treated. You can choose whether the intersection behaves strictly as an OAR (conservative approach, prioritizing healthy tissue constraints) or as a Tumor (prioritizing target dose accumulation).
 
-Configuring the Biological Roles:
-After making your target structures visible, proceed to Panel 2.1 (Biological Configuration) and click the Generate / Update Biological Roles Table button. The module will automatically populate the table exclusively with your visible structures.
+<img width="1917" height="881" alt="BOLOGICAL TABLE 2" src="https://github.com/user-attachments/assets/4efd0e94-b9fd-4ada-825e-62c2cc202caa" />
 
-For each structure in the table, you must define two critical dosimetric parameters:
+Check the number of delivered/planned fractions for both the Base and Boost plans in Panel 1. Click **Calculate Cumulative EQD2 Dose**. The voxel-by-voxel LQ engine will compute the final biological dose and render an Eclipse-style color wash directly on the fixed CT.
 
-Role (Tumor vs. OAR): Assign whether the structure is a Target (Tumor) or an Organ At Risk (OAR). This dictates which specific Alpha/Beta (α/β) ratio the algorithm will apply to that volume during the voxel-by-voxel EQD2/BED conversion.
+**Adjusting the Dose Colorwash:** Right below the calculate button, the *Dose Colorwash (Summed EQD2)* group lets you tune the display in real time:
+- **Dose range (Gy):** Lower handle = dose below this value is not colored. Upper handle = dose shown in the hottest color (red).
+- **Opacity:** Transparency of the colorwash over the CT.
+- **Hide dose above max:** Hides instead of saturating the dose above the upper limit (useful for brachytherapy hot spots).
+- **Presets:** *Auto* (2 Gy to 99.5th percentile × 1.1), *% of Rx* (enter the reference dose in EQD2; default 10–110%, editable) and *Brachy* (20–200% of Rx, hot spots above 200% hidden).
 
-Overlap Priority: In clinical scenarios where a Target volume and an OAR overlap, you must dictate how those intersecting voxels are mathematically treated. You can choose whether the intersection behaves strictly as an OAR (conservative approach, prioritizing healthy tissue constraints) or as a Tumor (prioritizing target dose accumulation).
+<img width="1924" height="884" alt="eqd2 v2" src="https://github.com/user-attachments/assets/ec4e8240-452c-405d-9afa-99191412338f" />
 
+**5. Panel 4: EQD2 Metrics, DVH, Export Dicom and PDF Report**
 
-**3. Reirradiation Caulculation settings**
+- **Metrics Table:** Adjust the *DMax Volume Constraint* (e.g., 0.03 cc) and click **Calculate Metrics EQD2** to extract precise DMax and DMean values for all configured structures.
+- **DVH:** Click **Show DVH** to plot interactive Dose-Volume Histograms (toggle between relative % and absolute cc). Use **Clinical Zoom** / **Full Dose Range** and the *DVH Legend* option to adjust the view.
+- **Export:** 
+  - **Export EQD2 to DICOM:** Packages the accumulated dose into a standard RTDOSE file (with a shadow RTPLAN) for direct TPS import.
+  - **Export Clinical Report (PDF):** Generates a print-ready document containing patient metadata, elapsed time, biological configuration, and metric results for legal traceability.
 
-With the CT images already registered, the extension streamlines your workflow. Thanks to the image registration algorithm, the newly registered and mapped Previous RT Dose (RD PREVIOUS_Resampled) is automatically loaded in the module, saving you manual steps and reducing setup errors.
-
-<img width="1814" height="925" alt="Reirradiation settings2" src="https://github.com/user-attachments/assets/3657c90e-b8ce-4fd7-ace2-676fd89fc131" />
-
-
-**Reirradiation Settings:**
-
-**Fractions:** Enter the number of delivered fractions for the previous treatment (RT1) and the planned fractions for the current treatment (RT2). (Note: If your RTDOSE was loaded with its corresponding RTPLAN, the module's DICOM tracker will automatically detect and populate these values for you).
-
-**Dual Alpha/Beta (α/β) Ratios:** The module now supports simultaneous dual biological summations. Enter both the α/β Ratio (OARs) (e.g., 3.0 Gy) and the α/β Ratio (Tumor) (e.g., 10.0 Gy). The algorithm evaluates each voxel and applies the correct ratio perfectly respecting the Roles and Overlap Priorities defined in your Biological Configuration table. You no longer need to run separate calculations for targets and healthy tissues.
-
-**Time-Discount Factor (Partial Recovery):** If you consider it necessary to apply a dose discount factor, enable the "Time-based Recovery" option. This feature accounts for the partial biological recovery of healthy tissues over time. Based on the selected elapsed time interval, the module applies a specific dose reduction factor to the previous treatment before the final summation (Note: These factors are based on *Nieder C, et al. Update of human spinal cord reirradiation tolerance based on additional data from 38 patients and provide a realistic biological estimation*):
-
-0 to 6 months: No recovery assumed. 0% discount is applied (100% of the previous dose is considered).
-
-6 to 12 months: Partial recovery assumed. A 25% discount factor is applied (75% of the previous dose is considered).
-
-12 to 24 months: Advanced recovery assumed. A 50% discount factor is applied (50% of the previous dose is considered).
-
-> 24 months: Prolonged recovery assumed. A 65% discount factor is applied (35% of the previous dose is considered).
-
-Click the Calculate Cumulative EQD2 Dose button.
-
-<img width="1911" height="928" alt="calculating EQD2 2" src="https://github.com/user-attachments/assets/6f2e51f0-cfe1-4fe4-a4f3-c6b7110a1138" />
-
-<img width="1911" height="925" alt="calculating EQD2 FINAL" src="https://github.com/user-attachments/assets/610fa803-4211-444e-aab0-52f3f51ff079" />
-
-**4 Visualizing the Results and DVH Analytics:**
-
-Once the cumulative EQD2 dose is calculated, you can instantly extract the dosimetric data for the structures you previously selected in the Biological Roles table.
 
 **Configurable DMax and Metrics Table:**
-
-<img width="1917" height="931" alt="DVH Y METRICAS" src="https://github.com/user-attachments/assets/c905dfb5-65a7-47f4-a2db-b22e41edc4f3" />
-
 Adjustable DMax Volume Constraint: Before calculating the metrics, you can specify the exact volume used to evaluate the Maximum Dose (DMax). Depending on your clinical protocol or the specific organ evaluated (e.g., spinal cord vs. bowel), you can select a true point dose (0 cc), a near-maximum dose (0.03 cc), or larger volumetric constraints (1 cc, 2 cc, up to 5 cc). Calculate Metrics: Click the calculate button to generate a detailed table displaying the Cumulative DMax and Cumulative Mean Dose (DMean) exclusively for the structures actively participating in your biological analysis.
 
-**Dose-Volume Histogram (DVH) Generation:**
-<img width="1918" height="932" alt="SOLO DVH" src="https://github.com/user-attachments/assets/3917eca8-0440-4db5-9959-956feaee0fa3" />
+<img width="704" height="581" alt="TABLA" src="https://github.com/user-attachments/assets/3355344c-ac1f-4771-9e35-84253d0e88bb" />
 
+
+**Dose-Volume Histogram (DVH) Generation:**
 To visually analyze the dose distribution, click the Generate DVH button. The module will plot interactive DVH curves for the accumulated EQD2 dose.
 Absolute vs. Relative Volume Toggle: You can easily switch the DVH Y-axis between Relative Volume (%) and Absolute Volume (cc). The algorithm extracts precise voxel spacing dimensions directly from the DICOM metadata, ensuring highly accurate volumetric rendering for your clinical constraints.
 
+**DVH navigation (v3.1):**
+- **Mouse wheel:** Zooms in/out centered on the cursor; reversing the wheel returns exactly to the previous view. Zoom and pan never leave the data range.
+- **Clinical Zoom:** Dose axis up to the clinically relevant dose (95th percentile of all visible structures × 1.25), ignoring small hot spots.
+- **Full Dose Range:** Dose axis up to the D0.1% of the hottest structure (+20%). In brachytherapy, near-source voxels (which can reach thousands of Gy EQD2) are excluded so the curves remain readable; the absolute Dmax is reported in the status bar.
+- **Legend:** Shown on the right side, outside the curves (can be moved inside or hidden).
+- **Tooltips:** Hover over any curve to read the exact dose and volume at that point.
 
-**5 Exporting Data and Clinical Reporting**
+<img width="1918" height="870" alt="dvh" src="https://github.com/user-attachments/assets/c92a811f-0cf7-4aec-b693-5509284a925e" />
+
+**Exporting Data and Clinical Reporting**
 
 Once your metrics and DVH are generated and clinically validated, you can securely export the accumulated dose and analysis for your medical records and Treatment Planning System (TPS).
 
