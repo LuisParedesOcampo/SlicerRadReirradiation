@@ -58,6 +58,16 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # =======================================================
         # BOTONES DE CARGA DE DATOS (Panel 1)
         # =======================================================
+        # Botón para iniciar un análisis nuevo: limpia escena, memoria e interfaz
+        self.new_analysis_button = qt.QPushButton("New Analysis (Clear All Data)")
+        self.new_analysis_button.setStyleSheet(
+            "background-color: #7f8c8d; color: white; padding: 5px; font-weight: bold;")
+        self.new_analysis_button.setToolTip(
+            "Removes ALL data from the scene (CT, doses, structures, registrations, EQD2, DVH),\n"
+            "frees memory and resets every panel. Use it before loading a new patient.")
+        self.new_analysis_button.connect('clicked(bool)', self.onNewAnalysisClicked)
+        loadDataFormLayout.addRow(self.new_analysis_button)
+
         load_buttons_layout = qt.QHBoxLayout()
 
         # Botón Principal (Automático) - Mantenemos la lógica intacta
@@ -759,6 +769,159 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # Empuja todo hacia arriba para que quede ordenado
         self.layout.addStretch(1)
 
+        # Guardamos el estado inicial de la interfaz para poder restaurarlo en un análisis nuevo
+        self._ui_defaults = self._captureUiDefaults()
+
+        # Si la escena se cierra (botón New Analysis o File > Close Scene) se reinicia la interfaz
+        self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndCloseEvent, self.onSceneEndClose)
+
+    def cleanup(self):
+        self.removeObservers()
+
+    # ====================================================================================================================
+    # NUEVO ANÁLISIS: LIMPIEZA DE ESCENA, MEMORIA E INTERFAZ
+    # ====================================================================================================================
+    def _captureUiDefaults(self):
+        """Guarda valores y estado (habilitado) de los controles tal como quedan al crear el módulo."""
+        defaults = {}
+        for attr, w in list(self.__dict__.items()):
+            try:
+                if isinstance(w, (qt.QSpinBox, qt.QDoubleSpinBox)):
+                    defaults[attr] = ('value', w.value, w.enabled)
+                elif isinstance(w, qt.QCheckBox):
+                    defaults[attr] = ('checked', w.checked, w.enabled)
+                elif isinstance(w, ctk.ctkSliderWidget):
+                    defaults[attr] = ('value', w.value, w.enabled)
+                elif isinstance(w, qt.QLineEdit):
+                    defaults[attr] = ('text', w.text, w.enabled)
+                elif isinstance(w, qt.QPushButton):
+                    defaults[attr] = ('button', None, w.enabled)
+            except Exception:
+                pass
+        return defaults
+
+    def _restoreUiDefaults(self):
+        for attr, (kind, value, enabled) in getattr(self, '_ui_defaults', {}).items():
+            w = getattr(self, attr, None)
+            if w is None:
+                continue
+            try:
+                if kind == 'value':
+                    w.value = value
+                elif kind == 'checked':
+                    w.checked = value
+                elif kind == 'text':
+                    w.text = value
+                w.enabled = enabled
+            except Exception as e:
+                logging.debug(f"Could not restore {attr}: {e}")
+
+    def resetAnalysisUI(self):
+        """Deja todos los paneles como recién abiertos (no toca la escena)."""
+        import vtk
+
+        # Estado interno de Python ligado a nodos de la escena anterior
+        old_chart = getattr(self, '_dvh_chart_node', None)
+        if old_chart is not None:
+            self.removeObserver(old_chart, vtk.vtkCommand.ModifiedEvent, self._onDvhChartModified)
+        self._dvh_chart_node = None
+        self._dvh_series_ids = []
+        self.eqd2_node = None
+        self._hidden_boost_a_node = None
+        self._hidden_boost_b_node = None
+        self.manual_transform_node = None
+        self.base_translation = [0.0, 0.0, 0.0]
+
+        # Selectores de nodos
+        self._setSelectorsMode("STRICT")
+        for attr, w in list(self.__dict__.items()):
+            if isinstance(w, slicer.qMRMLNodeComboBox):
+                try:
+                    w.setCurrentNode(None)
+                except Exception:
+                    pass
+        if hasattr(self, 'segments_table'):
+            try:
+                self.segments_table.setSegmentationNode(None)
+            except Exception:
+                pass
+
+        # Títulos, tablas y controles
+        self.rt1_groupBox.setTitle("RT1: Previous Treatment (Moving)")
+        self.rt2_groupBox.setTitle("RT2: Current Plan (Fixed)")
+        for table in (getattr(self, 'bio_table', None), getattr(self, 'metrics_table', None)):
+            if table is not None:
+                table.clearContents()
+                table.setRowCount(0)
+        self._restoreUiDefaults()
+        if hasattr(self, 'colorwashGroupBox'):
+            self.colorwashGroupBox.enabled = False
+
+        # Vistas: diseño estándar y cortes recentrados
+        try:
+            slicer.app.layoutManager().setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView)
+            slicer.util.resetSliceViews()
+        except Exception:
+            pass
+
+    def onSceneEndClose(self, caller=None, event=None):
+        self.resetAnalysisUI()
+
+    def onNewAnalysisClicked(self):
+        if not slicer.util.confirmOkCancelDisplay(
+                "This will remove ALL data from the scene (CT, doses, structures, registrations, "
+                "EQD2 results and DVH) and free the memory.\n\n"
+                "Export any report or DICOM you need before continuing.\n\nStart a new analysis?",
+                windowTitle="New Analysis"):
+            return
+        import gc
+        slicer.util.showStatusMessage("Clearing scene and freeing memory...")
+        slicer.app.processEvents()
+        slicer.mrmlScene.Clear(0)  # Dispara EndCloseEvent -> resetAnalysisUI()
+        gc.collect()
+        slicer.app.processEvents()
+        slicer.util.showStatusMessage("Scene cleared. Load the new patient from the DICOM browser.")
+
+    def _offerRemoveOtherPatients(self, shNode, keep_patient_id, patients_dict):
+        """Con varios pacientes en la escena, ofrece borrar los demás (y sus resultados) de la memoria.
+        Devuelve True si se eliminaron."""
+        others = [pid for pid in patients_dict if pid != keep_patient_id]
+        if not others:
+            return False
+        other_names = ", ".join(patients_dict[pid] for pid in others)
+        if not slicer.util.confirmYesNoDisplay(
+                f"Data from other patients is loaded: {other_names}.\n\n"
+                "Remove them (and any previous analysis results) from the scene to avoid mixing data "
+                "and free memory?",
+                windowTitle="Other Patients Loaded"):
+            return False
+
+        import gc
+        slicer.util.showStatusMessage("Removing other patients from the scene...")
+        slicer.app.processEvents()
+
+        # Resultados de análisis previos (EQD2, dosis remuestreadas, transformadas, DVH)
+        # que no cuelgan del paciente seleccionado en la jerarquía DICOM
+        patient_level = slicer.vtkMRMLSubjectHierarchyConstants.GetDICOMLevelPatient()
+        derived_classes = ["vtkMRMLScalarVolumeNode", "vtkMRMLSegmentationNode", "vtkMRMLTransformNode",
+                           "vtkMRMLTableNode", "vtkMRMLPlotSeriesNode", "vtkMRMLPlotChartNode"]
+        for class_name in derived_classes:
+            for node in list(slicer.util.getNodesByClass(class_name)):
+                item_id = shNode.GetItemByDataNode(node)
+                owner = shNode.GetItemAncestorAtLevel(item_id, patient_level) if item_id else 0
+                if owner != keep_patient_id:
+                    slicer.mrmlScene.RemoveNode(node)
+
+        # Ramas DICOM completas de los otros pacientes
+        for pid in others:
+            if shNode.GetItemDataNode(pid) is None and shNode.GetItemName(pid):
+                shNode.RemoveItem(pid)
+
+        self.resetAnalysisUI()
+        gc.collect()
+        slicer.util.showStatusMessage("Other patients removed from the scene.")
+        return True
+
     # ====================================================================================================================
     # FUNCIONES CONECTADAS
     # ==================================================================================================================
@@ -815,6 +978,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 if pname == selected_name:
                     target_patient_id = pid
                     break
+            if self._offerRemoveOtherPatients(shNode, target_patient_id, patients_dict):
+                all_volumes = slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")
         else:
             target_patient_id = list(patients_dict.keys())[0]
 
@@ -1129,6 +1294,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 if pname == selected_name:
                     target_patient_id = pid
                     break
+            if self._offerRemoveOtherPatients(shNode, target_patient_id, patients_dict):
+                all_volumes = slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")
         else:
             target_patient_id = list(patients_dict.keys())[0]
 
