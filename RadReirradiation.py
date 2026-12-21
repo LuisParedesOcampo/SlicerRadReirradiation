@@ -557,6 +557,93 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.layout.addWidget(metricsCollapsibleButton)
         metricsFormLayout = qt.QFormLayout(metricsCollapsibleButton)
 
+        # ==========================================================
+        # 4.0 CONTROL DEL COLORWASH DE DOSIS EQD2 (ESTILO ECLIPSE)
+        # ==========================================================
+        colorwashGroupBox = ctk.ctkCollapsibleGroupBox()
+        colorwashGroupBox.title = "Dose Colorwash (Summed EQD2)"
+        metricsFormLayout.addRow(colorwashGroupBox)
+        colorwashFormLayout = qt.QFormLayout(colorwashGroupBox)
+
+        # Slider doble: rango mínimo / máximo visible del colorwash (Gy)
+        self.cw_range_widget = ctk.ctkRangeWidget()
+        self.cw_range_widget.decimals = 1
+        self.cw_range_widget.singleStep = 0.1
+        self.cw_range_widget.minimum = 0.0
+        self.cw_range_widget.maximum = 100.0
+        self.cw_range_widget.setValues(2.0, 100.0)
+        self.cw_range_widget.suffix = " Gy"
+        self.cw_range_widget.setToolTip(
+            "Lower handle: dose below this value is hidden (no color).\n"
+            "Upper handle: dose mapped to the hottest color (red).")
+        colorwashFormLayout.addRow("Dose range (Gy): ", self.cw_range_widget)
+
+        # Opacidad del colorwash sobre el CT
+        self.cw_opacity_slider = ctk.ctkSliderWidget()
+        self.cw_opacity_slider.decimals = 2
+        self.cw_opacity_slider.singleStep = 0.05
+        self.cw_opacity_slider.minimum = 0.0
+        self.cw_opacity_slider.maximum = 1.0
+        self.cw_opacity_slider.value = 0.4
+        colorwashFormLayout.addRow("Opacity: ", self.cw_opacity_slider)
+
+        # Qué hacer con la dosis por encima del máximo
+        self.cw_hide_above_checkbox = qt.QCheckBox("Hide dose above max (instead of showing it in red)")
+        self.cw_hide_above_checkbox.checked = False
+        self.cw_hide_above_checkbox.setToolTip(
+            "Useful in brachytherapy to hide the hot spots around the sources.")
+        colorwashFormLayout.addRow(self.cw_hide_above_checkbox)
+
+        # Dosis de referencia (prescripción) para los ajustes rápidos
+        self.cw_reference_spinbox = qt.QDoubleSpinBox()
+        self.cw_reference_spinbox.setRange(0.0, 1000.0)
+        self.cw_reference_spinbox.setDecimals(2)
+        self.cw_reference_spinbox.setSingleStep(1.0)
+        self.cw_reference_spinbox.setValue(0.0)
+        self.cw_reference_spinbox.setSuffix(" Gy")
+        self.cw_reference_spinbox.setToolTip(
+            "Reference (prescription) dose in EQD2 Gy, used by the '% of Rx' and 'Brachy' presets.")
+        colorwashFormLayout.addRow("Reference dose (EQD2): ", self.cw_reference_spinbox)
+
+        # Porcentajes editables para el preset "% of Rx"
+        self.cw_rx_low_pct = qt.QSpinBox()
+        self.cw_rx_low_pct.setRange(0, 500)
+        self.cw_rx_low_pct.setValue(10)
+        self.cw_rx_low_pct.setSuffix(" %")
+        self.cw_rx_high_pct = qt.QSpinBox()
+        self.cw_rx_high_pct.setRange(1, 1000)
+        self.cw_rx_high_pct.setValue(110)
+        self.cw_rx_high_pct.setSuffix(" %")
+        pctLayout = qt.QHBoxLayout()
+        pctLayout.addWidget(qt.QLabel("from"))
+        pctLayout.addWidget(self.cw_rx_low_pct)
+        pctLayout.addWidget(qt.QLabel("to"))
+        pctLayout.addWidget(self.cw_rx_high_pct)
+        colorwashFormLayout.addRow("'% of Rx' range: ", pctLayout)
+
+        # Botones de ajuste rápido
+        self.cw_auto_button = qt.QPushButton("Auto")
+        self.cw_auto_button.setToolTip("2 Gy to 99.5th percentile x 1.1 (original automatic range).")
+        self.cw_rx_button = qt.QPushButton("% of Rx")
+        self.cw_rx_button.setToolTip("Range set as a percentage of the reference dose (default 10% - 110%).")
+        self.cw_brachy_button = qt.QPushButton("Brachy")
+        self.cw_brachy_button.setToolTip("20% - 200% of the reference dose, hot spots above 200% hidden.")
+        presetsLayout = qt.QHBoxLayout()
+        presetsLayout.addWidget(self.cw_auto_button)
+        presetsLayout.addWidget(self.cw_rx_button)
+        presetsLayout.addWidget(self.cw_brachy_button)
+        colorwashFormLayout.addRow("Presets: ", presetsLayout)
+
+        colorwashGroupBox.enabled = False  # Se habilita cuando existe el EQD2 sumado
+
+        self.cw_range_widget.connect('valuesChanged(double,double)', self.onColorwashChanged)
+        self.cw_hide_above_checkbox.connect('toggled(bool)', self.onColorwashChanged)
+        self.cw_opacity_slider.connect('valueChanged(double)', self.onColorwashOpacityChanged)
+        self.cw_auto_button.connect('clicked(bool)', self.onColorwashPresetAuto)
+        self.cw_rx_button.connect('clicked(bool)', self.onColorwashPresetRx)
+        self.cw_brachy_button.connect('clicked(bool)', self.onColorwashPresetBrachy)
+        self.colorwashGroupBox = colorwashGroupBox
+
         # Botón para calcular
         self.calc_metrics_button = qt.QPushButton("Calculate Metrics EQD2")
         self.calc_metrics_button.setStyleSheet(
@@ -1353,6 +1440,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             # 5. ACTUALIZACIÓN VISUAL POST-CÁLCULO
             # ==========================================================
             self.eqd2_node = resultado
+            self.initColorwashControls()
 
             if hasattr(self, 'exportButton'):
                 self.exportButton.enabled = True
@@ -1371,6 +1459,86 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self.applyButton.setEnabled(True)
             slicer.util.showStatusMessage("Ready.")
             progress_dialog.close()
+
+    # ==========================================================
+    # CONTROL INTERACTIVO DEL COLORWASH (EQD2 SUMADO)
+    # ==========================================================
+    def _hasEqd2Node(self):
+        node = getattr(self, 'eqd2_node', None)
+        return node is not None and slicer.mrmlScene.IsNodePresent(node)
+
+    def initColorwashControls(self):
+        """Configura los sliders con el rango del EQD2 recién calculado y aplica el rango automático."""
+        if not self._hasEqd2Node():
+            return
+        import numpy as np
+        dosis_max = float(np.max(slicer.util.arrayFromVolume(self.eqd2_node)))
+        slider_max = max(1.0, np.ceil(dosis_max * 1.05))
+
+        self.cw_range_widget.blockSignals(True)
+        self.cw_range_widget.maximum = slider_max
+        self.cw_range_widget.blockSignals(False)
+
+        self.colorwashGroupBox.enabled = True
+        self.onColorwashPresetAuto()
+        self.onColorwashOpacityChanged(self.cw_opacity_slider.value)
+
+    def _setColorwashRange(self, minimo, maximo, hide_above=None):
+        maximo = min(maximo, self.cw_range_widget.maximum)
+        minimo = max(0.0, min(minimo, maximo - 0.1))
+        self.cw_range_widget.blockSignals(True)
+        self.cw_hide_above_checkbox.blockSignals(True)
+        self.cw_range_widget.setValues(minimo, maximo)
+        if hide_above is not None:
+            self.cw_hide_above_checkbox.checked = hide_above
+        self.cw_range_widget.blockSignals(False)
+        self.cw_hide_above_checkbox.blockSignals(False)
+        self.onColorwashChanged()
+
+    def onColorwashChanged(self, *args):
+        if not self._hasEqd2Node():
+            return
+        self.logic.aplicarColorwash(
+            self.eqd2_node,
+            self.cw_range_widget.minimumValue,
+            self.cw_range_widget.maximumValue,
+            hide_above=self.cw_hide_above_checkbox.checked)
+
+    def onColorwashOpacityChanged(self, value):
+        slicer.util.setSliceViewerLayers(foregroundOpacity=value)
+
+    def onColorwashPresetAuto(self, *args):
+        if not self._hasEqd2Node():
+            return
+        minimo, maximo = self.logic.calcularRangoColorwashAuto(self.eqd2_node)
+        self._setColorwashRange(minimo, maximo, hide_above=False)
+
+    def _getReferenceDose(self):
+        rx = self.cw_reference_spinbox.value
+        if rx <= 0:
+            slicer.util.warningDisplay(
+                "Enter the reference (prescription) dose in EQD2 Gy before using this preset.",
+                windowTitle="Dose Colorwash")
+            return None
+        return rx
+
+    def onColorwashPresetRx(self, *args):
+        if not self._hasEqd2Node():
+            return
+        rx = self._getReferenceDose()
+        if rx is None:
+            return
+        low = rx * self.cw_rx_low_pct.value / 100.0
+        high = rx * self.cw_rx_high_pct.value / 100.0
+        self._setColorwashRange(low, high, hide_above=False)
+
+    def onColorwashPresetBrachy(self, *args):
+        if not self._hasEqd2Node():
+            return
+        rx = self._getReferenceDose()
+        if rx is None:
+            return
+        self._setColorwashRange(rx * 0.20, rx * 2.0, hide_above=True)
 
     def updateVisualizationSelector(self, node=None):
         """Filtra el combobox del Panel 2 para mostrar solo las estructuras cargadas en el Panel 1"""
@@ -3133,49 +3301,8 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
         # ==========================================================
         # --- PASO E: AUTOMATIZACIÓN VISUAL (RECORTE CLÍNICO) ---
         # ==========================================================
-        voxeles_con_dosis = eqd2_total[eqd2_total > 1.0]
-        dosis_absoluta_max = np.max(eqd2_total)
-
-        if len(voxeles_con_dosis) > 0:
-            p99_5 = np.percentile(voxeles_con_dosis, 99.5)
-            dosis_maxima_visual = p99_5 * 1.1
-            dosis_maxima_visual = min(dosis_maxima_visual, dosis_absoluta_max)
-        else:
-            dosis_maxima_visual = dosis_absoluta_max
-
-        umbral_minimo = 2.0
-
-        display_node = eqd2_node.GetDisplayNode()
-        if display_node is None:
-            eqd2_node.CreateDefaultDisplayNodes()
-            display_node = eqd2_node.GetDisplayNode()
-
-        color_name = "Eclipse_Dose_Wash"
-        color_node = slicer.mrmlScene.GetFirstNodeByName(color_name)
-
-        if not color_node:
-            color_node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLColorTableNode", color_name)
-            color_node.SetTypeToUser()
-            color_node.SetNumberOfColors(256)
-
-            ctf = vtk.vtkColorTransferFunction()
-            ctf.AddRGBPoint(0.00, 0.0, 0.0, 0.6)
-            ctf.AddRGBPoint(0.25, 0.0, 0.8, 1.0)
-            ctf.AddRGBPoint(0.50, 0.0, 1.0, 0.0)
-            ctf.AddRGBPoint(0.75, 1.0, 1.0, 0.0)
-            ctf.AddRGBPoint(0.90, 1.0, 0.5, 0.0)
-            ctf.AddRGBPoint(1.00, 1.0, 0.0, 0.0)
-
-            for i in range(256):
-                r, g, b = ctf.GetColor(i / 255.0)
-                color_node.SetColor(i, str(i), r, g, b, 1.0)
-
-        display_node.SetAndObserveColorNodeID(color_node.GetID())
-        display_node.SetAutoWindowLevel(False)
-        display_node.SetWindowLevelMinMax(umbral_minimo, dosis_maxima_visual)
-        display_node.SetApplyThreshold(1)
-        display_node.SetLowerThreshold(umbral_minimo)
-        display_node.SetUpperThreshold(dosis_absoluta_max)
+        umbral_minimo, dosis_maxima_visual = self.calcularRangoColorwashAuto(eqd2_node)
+        self.aplicarColorwash(eqd2_node, umbral_minimo, dosis_maxima_visual, hide_above=False)
 
         # ==========================================================
         # CORRECCIÓN DE CAPAS: Restaurar el CT original al fondo
@@ -3195,6 +3322,68 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
 
         slicer.util.showStatusMessage("EQD2 Voxel-Based calculation completed successfully!")
         return eqd2_node
+
+    # ==========================================================
+    # COLORWASH DE DOSIS (ESTILO ECLIPSE)
+    # ==========================================================
+    def calcularRangoColorwashAuto(self, dose_node):
+        """Rango automático: 2 Gy hasta el percentil 99.5 x 1.1 (sin superar la dosis máxima)."""
+        import numpy as np
+        dosis = slicer.util.arrayFromVolume(dose_node)
+        dosis_absoluta_max = float(np.max(dosis))
+        voxeles_con_dosis = dosis[dosis > 1.0]
+        if len(voxeles_con_dosis) > 0:
+            dosis_maxima_visual = min(float(np.percentile(voxeles_con_dosis, 99.5)) * 1.1, dosis_absoluta_max)
+        else:
+            dosis_maxima_visual = dosis_absoluta_max
+        umbral_minimo = min(2.0, dosis_maxima_visual * 0.5)
+        return umbral_minimo, dosis_maxima_visual
+
+    def _getEclipseColorNode(self):
+        color_name = "Eclipse_Dose_Wash"
+        color_node = slicer.mrmlScene.GetFirstNodeByName(color_name)
+        if not color_node:
+            color_node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLColorTableNode", color_name)
+            color_node.SetTypeToUser()
+            color_node.SetNumberOfColors(256)
+
+            ctf = vtk.vtkColorTransferFunction()
+            ctf.AddRGBPoint(0.00, 0.0, 0.0, 0.6)
+            ctf.AddRGBPoint(0.25, 0.0, 0.8, 1.0)
+            ctf.AddRGBPoint(0.50, 0.0, 1.0, 0.0)
+            ctf.AddRGBPoint(0.75, 1.0, 1.0, 0.0)
+            ctf.AddRGBPoint(0.90, 1.0, 0.5, 0.0)
+            ctf.AddRGBPoint(1.00, 1.0, 0.0, 0.0)
+
+            for i in range(256):
+                r, g, b = ctf.GetColor(i / 255.0)
+                color_node.SetColor(i, str(i), r, g, b, 1.0)
+        return color_node
+
+    def aplicarColorwash(self, dose_node, dosis_min, dosis_max, hide_above=False):
+        """Mapea [dosis_min, dosis_max] a la escala de colores completa.
+        Por debajo de dosis_min no se pinta. Por encima de dosis_max se pinta en rojo
+        (saturado) o se oculta si hide_above=True (útil en braquiterapia)."""
+        import numpy as np
+        if dose_node is None:
+            return
+        display_node = dose_node.GetDisplayNode()
+        if display_node is None:
+            dose_node.CreateDefaultDisplayNodes()
+            display_node = dose_node.GetDisplayNode()
+
+        dosis_min = float(dosis_min)
+        dosis_max = float(max(dosis_max, dosis_min + 0.01))
+        dosis_absoluta_max = float(np.max(slicer.util.arrayFromVolume(dose_node)))
+
+        display_node.SetAndObserveColorNodeID(self._getEclipseColorNode().GetID())
+        display_node.SetAutoWindowLevel(False)
+        display_node.SetWindowLevelMinMax(dosis_min, dosis_max)
+        display_node.SetAutoThreshold(False)
+        display_node.SetApplyThreshold(1)
+        display_node.SetLowerThreshold(dosis_min)
+        display_node.SetUpperThreshold(dosis_max if hide_above else max(dosis_absoluta_max, dosis_max))
+
 
 # ==========================================================
 # 4. PRUEBAS AUTOMATIZADAS
