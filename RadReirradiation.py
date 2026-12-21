@@ -548,21 +548,13 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         # Connect button to function
         self.applyButton.connect('clicked(bool)', self.onApplyButton)
-        # ==========================================================
-        # PANEL 4: ANÁLISIS DOSIMÉTRICO (EQD2 METRICS)
-        # ==========================================================
-
-        metricsCollapsibleButton = ctk.ctkCollapsibleButton()
-        metricsCollapsibleButton.text = "4: EQD2 Metrics, DVH, Export Dicom and PDF Report"
-        self.layout.addWidget(metricsCollapsibleButton)
-        metricsFormLayout = qt.QFormLayout(metricsCollapsibleButton)
 
         # ==========================================================
-        # 4.0 CONTROL DEL COLORWASH DE DOSIS EQD2 (ESTILO ECLIPSE)
+        # 3.2.1 CONTROL DEL COLORWASH DE DOSIS EQD2 (ESTILO ECLIPSE)
         # ==========================================================
         colorwashGroupBox = ctk.ctkCollapsibleGroupBox()
         colorwashGroupBox.title = "Dose Colorwash (Summed EQD2)"
-        metricsFormLayout.addRow(colorwashGroupBox)
+        parametersFormLayout.addRow(colorwashGroupBox)
         colorwashFormLayout = qt.QFormLayout(colorwashGroupBox)
 
         # Slider doble: rango mínimo / máximo visible del colorwash (Gy)
@@ -643,6 +635,15 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.cw_rx_button.connect('clicked(bool)', self.onColorwashPresetRx)
         self.cw_brachy_button.connect('clicked(bool)', self.onColorwashPresetBrachy)
         self.colorwashGroupBox = colorwashGroupBox
+
+        # ==========================================================
+        # PANEL 4: ANÁLISIS DOSIMÉTRICO (EQD2 METRICS)
+        # ==========================================================
+
+        metricsCollapsibleButton = ctk.ctkCollapsibleButton()
+        metricsCollapsibleButton.text = "4: EQD2 Metrics, DVH, Export Dicom and PDF Report"
+        self.layout.addWidget(metricsCollapsibleButton)
+        metricsFormLayout = qt.QFormLayout(metricsCollapsibleButton)
 
         # Botón para calcular
         self.calc_metrics_button = qt.QPushButton("Calculate Metrics EQD2")
