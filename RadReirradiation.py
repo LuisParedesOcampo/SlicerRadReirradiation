@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import vtk
 import ctk
 import qt
@@ -67,6 +68,25 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             "frees memory and resets every panel. Use it before loading a new patient.")
         self.new_analysis_button.connect('clicked(bool)', self.onNewAnalysisClicked)
         loadDataFormLayout.addRow(self.new_analysis_button)
+
+        # Fast loader: reads the DICOM database directly and loads only the chosen structures
+        fast_load_layout = qt.QHBoxLayout()
+        self.fast_load_button = qt.QPushButton("Fast Load: Select Data and Structures")
+        self.fast_load_button.setStyleSheet(
+            "background-color: #27ae60; color: white; padding: 5px; font-weight: bold;")
+        self.fast_load_button.setToolTip(
+            "Loads CT, dose and ONLY the structures you choose for RT1 and RT2, and assigns them automatically.\n"
+            "Much of the DICOM loading time is spent building 3D surfaces for structures that are never used\n"
+            "(body, couch, rings...).")
+        self.fast_load_button.connect('clicked(bool)', self.onFastLoadClicked)
+        self.add_structures_button = qt.QPushButton("Add Structures")
+        self.add_structures_button.setStyleSheet("padding: 5px; font-weight: bold;")
+        self.add_structures_button.setToolTip(
+            "Adds structures that were left out in Fast Load, without reloading the patient.")
+        self.add_structures_button.connect('clicked(bool)', self.onAddStructuresClicked)
+        fast_load_layout.addWidget(self.fast_load_button, 7)
+        fast_load_layout.addWidget(self.add_structures_button, 3)
+        loadDataFormLayout.addRow(fast_load_layout)
 
         load_buttons_layout = qt.QHBoxLayout()
 
@@ -887,7 +907,160 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         slicer.mrmlScene.Clear(0)  # Dispara EndCloseEvent -> resetAnalysisUI()
         gc.collect()
         slicer.app.processEvents()
-        slicer.util.showStatusMessage("Scene cleared. Load the new patient from the DICOM browser.")
+        slicer.util.showStatusMessage("Scene cleared. Load the new patient with Fast Load or from the DICOM browser.")
+
+    # ====================================================================================================================
+    # FAST LOAD: CT, DOSE AND ONLY THE SELECTED STRUCTURES
+    # ====================================================================================================================
+    def _checkFastLoadRequirements(self):
+        if not slicer.dicomDatabase or not slicer.dicomDatabase.isOpen:
+            slicer.util.warningDisplay(
+                "The DICOM database is not open. Open the DICOM module once and try again.",
+                windowTitle="Fast Load")
+            return False
+        if 'DicomRtImportExportPlugin' not in getattr(slicer.modules, 'dicomPlugins', {}):
+            slicer.util.warningDisplay(
+                "The SlicerRT extension is required to load RTDOSE and RTSTRUCT files.",
+                windowTitle="Fast Load")
+            return False
+        return True
+
+    def onFastLoadClicked(self, *args):
+        if not self._checkFastLoadRequirements():
+            return
+        dialog = _FastLoadDialog(self.logic)
+        if not dialog.exec_():
+            return
+        selection = dialog.selection
+
+        has_data = (slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")
+                    or slicer.util.getNodesByClass("vtkMRMLSegmentationNode"))
+        if has_data and not slicer.util.confirmOkCancelDisplay(
+                "The scene already contains data. Fast Load starts a new analysis and will remove ALL data "
+                "from the scene.\n\nExport any report or DICOM you need before continuing.\n\nContinue?",
+                windowTitle="Fast Load"):
+            return
+        slicer.mrmlScene.Clear(0)  # Triggers EndCloseEvent -> resetAnalysisUI()
+
+        import time
+        start = time.time()
+        missing = []
+        loaded = {}
+        steps = []
+        for prefix, label in (("PREV", "RT1"), ("CURR", "RT2")):
+            for kind in ("CT", "RS", "DOSE", "BOOST"):
+                if selection[prefix].get(kind):
+                    steps.append((prefix, label, kind))
+        progress = slicer.util.createProgressDialog(maximum=len(steps), windowTitle="Fast Load", autoClose=False)
+        progress.setCancelButton(None)
+        try:
+            for index, (prefix, label, kind) in enumerate(steps):
+                progress.labelText = f"Loading {label}: {self._FAST_LOAD_LABELS[kind]}..."
+                progress.value = index
+                slicer.app.processEvents()
+                step_start = time.time()
+                item = selection[prefix][kind]
+                if kind == "CT":
+                    node = self.logic.loadCtSeries(item["files"])
+                elif kind == "RS":
+                    node, not_loaded = self.logic.loadStructures(item["file"], item["rois"])
+                    node.SetAttribute(self.logic.STRUCT_UID_ATTRIBUTE, item["uid"])
+                    missing += [f"{label}: {name}" for name in not_loaded]
+                else:
+                    node = self.logic.loadRtFile(item["file"], "vtkMRMLScalarVolumeNode")
+                loaded[(prefix, kind)] = node
+                logging.info(f"Fast Load: {label} {kind} loaded in {time.time() - step_start:.1f} s")
+        except Exception as e:
+            logging.exception("Fast Load failed")
+            progress.close()
+            # Never leave a half-loaded patient in the scene
+            slicer.mrmlScene.Clear(0)
+            slicer.util.errorDisplay(f"Fast Load failed and the scene was cleared:\n{str(e)}",
+                                     windowTitle="Fast Load")
+            return
+        progress.close()
+
+        self._assignFastLoadedNodes(selection, loaded)
+        elapsed = time.time() - start
+        logging.info(f"Fast Load: total time {elapsed:.1f} s")
+        slicer.util.showStatusMessage(f"Fast Load completed in {elapsed:.0f} s for {selection['patient']}")
+        self._warnMissingStructures(missing)
+
+    _FAST_LOAD_LABELS = {"CT": "CT", "RS": "structures", "DOSE": "dose", "BOOST": "boost dose"}
+
+    def _warnMissingStructures(self, missing):
+        if missing:
+            slicer.util.warningDisplay(
+                "These structures could not be loaded as contours (they are empty or contain a single point):\n\n"
+                + "\n".join(missing), windowTitle="Structures Not Loaded")
+
+    def _assignFastLoadedNodes(self, selection, loaded):
+        """Tags the loaded nodes with their role and assigns them to the Panel 1 selectors."""
+        for (prefix, kind), node in loaded.items():
+            volume_type = "DOSE" if kind == "BOOST" else kind
+            node.SetAttribute("RadReirradiationRole", f"{prefix}_{volume_type}")
+            node.SetAttribute("VolumeType", volume_type)
+        self._setSelectorsMode("STRICT")
+        slicer.app.processEvents()
+
+        patient = selection["patient"]
+        self.rt1_groupBox.setTitle(
+            f"RT1: Previous Treatment (Moving)  [ {patient} | Date: {selection['PREV']['date']} ]")
+        self.rt2_groupBox.setTitle(f"RT2: Current Plan (Fixed)  [ {patient} | Date: {selection['CURR']['date']} ]")
+
+        selectors = {
+            ("PREV", "CT"): self.moving_ct_selector, ("PREV", "DOSE"): self.moving_dose_selector,
+            ("PREV", "RS"): self.moving_rtstruct_selector, ("PREV", "BOOST"): self.moving_boost_dose_selector,
+            ("CURR", "CT"): self.fixed_ct_selector, ("CURR", "DOSE"): self.fixed_dose_selector,
+            ("CURR", "RS"): self.fixed_rtstruct_selector, ("CURR", "BOOST"): self.fixed_boost_dose_selector,
+        }
+        self.boost_a_checkbox.setChecked(("PREV", "BOOST") in loaded)
+        self.boost_b_checkbox.setChecked(("CURR", "BOOST") in loaded)
+        for key, selector in selectors.items():
+            selector.setCurrentNode(loaded.get(key))
+
+        self.autoSelectLatestRTStruct()
+        slicer.util.setSliceViewerLayers(background=loaded[("CURR", "CT")], foreground=None, fit=True)
+
+    def onAddStructuresClicked(self, *args):
+        if not self._checkFastLoadRequirements():
+            return
+        candidates = []
+        for label, selector in (("RT1", self.moving_rtstruct_selector), ("RT2", self.fixed_rtstruct_selector)):
+            node = selector.currentNode()
+            uid = node.GetAttribute(self.logic.STRUCT_UID_ATTRIBUTE) if node else None
+            path = slicer.dicomDatabase.fileForInstance(uid) if uid else None
+            if not path or not os.path.exists(path):
+                continue
+            already = self.logic.loadedRoiNumbers(node)
+            rois = [r for r in self.logic.readRoiList(path) if r["number"] not in already]
+            if rois:
+                candidates.append((label, node, path, rois))
+        if not candidates:
+            slicer.util.infoDisplay(
+                "There are no additional structures to load.\n\n"
+                "This option works with patients loaded through Fast Load whose DICOM files are still available.",
+                windowTitle="Add Structures")
+            return
+
+        dialog = _AddStructuresDialog([(label, rois) for label, _, _, rois in candidates])
+        if not dialog.exec_():
+            return
+        missing = []
+        qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
+        try:
+            for (label, node, path, _), numbers in zip(candidates, dialog.selection):
+                if numbers:
+                    not_loaded = self.logic.addStructures(node, path, numbers)
+                    missing += [f"{label}: {name}" for name in not_loaded]
+        except Exception as e:
+            logging.exception("Add Structures failed")
+            qt.QApplication.restoreOverrideCursor()
+            slicer.util.errorDisplay(f"Could not add the structures:\n{str(e)}", windowTitle="Add Structures")
+            return
+        qt.QApplication.restoreOverrideCursor()
+        slicer.util.showStatusMessage("Structures added.")
+        self._warnMissingStructures(missing)
 
     def _offerRemoveOtherPatients(self, shNode, keep_patient_id, patients_dict):
         """Con varios pacientes en la escena, ofrece borrar los demás (y sus resultados) de la memoria.
@@ -3384,6 +3557,203 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
     def __init__(self):
         ScriptedLoadableModuleLogic.__init__(self)
 
+    # ==========================================================
+    # FAST LOAD
+    # ==========================================================
+    STRUCT_UID_ATTRIBUTE = "RadReirradiation.StructureSetUID"
+    ROI_NUMBER_TAG = "DicomRtImport.RoiNumber"  # Segment tag written by SlicerRT
+
+    # Structures that are rarely analyzed but expensive to load. They are only unchecked by default.
+    _BULKY_ROI_TYPES = {"EXTERNAL", "SUPPORT", "DOSE_REGION", "CONTROL", "ISOCENTER", "MARKER", "REGISTRATION",
+                        "FIXATION"}
+    _BULKY_ROI_NAMES = re.compile(
+        r"^(couch|table)|^(body|external|skin|piel|cuerpo|contorno|mesa)([\W_\d].*)?$"
+        r"|(^|[\W_])(couch|ring|rings|anillo|anillos)([\W_\d]|$)", re.IGNORECASE)
+
+    @classmethod
+    def isBulkyStructure(cls, name, roi_type=""):
+        return (roi_type or "").upper() in cls._BULKY_ROI_TYPES or bool(cls._BULKY_ROI_NAMES.search(name.strip()))
+
+    @classmethod
+    def readRoiList(cls, path):
+        """Returns the ROIs of an RTSTRUCT (number, name, bulky) without decoding the contours."""
+        import pydicom
+        ds = pydicom.dcmread(path, force=True, specific_tags=["StructureSetROISequence", "RTROIObservationsSequence"])
+        types = {}
+        for observation in ds.get("RTROIObservationsSequence") or []:
+            if "ReferencedROINumber" in observation:
+                types[int(observation.ReferencedROINumber)] = str(observation.get("RTROIInterpretedType") or "")
+        rois = []
+        for roi in ds.get("StructureSetROISequence") or []:
+            number = int(roi.ROINumber)
+            name = str(roi.get("ROIName") or f"ROI {number}")
+            rois.append({"number": number, "name": name, "bulky": cls.isBulkyStructure(name, types.get(number, ""))})
+        return rois
+
+    @staticmethod
+    def referencedCtSeriesUid(path):
+        """Series UID of the image on which an RTSTRUCT was contoured ('' if not specified)."""
+        import pydicom
+        ds = pydicom.dcmread(path, force=True, specific_tags=["ReferencedFrameOfReferenceSequence"])
+        for frame in ds.get("ReferencedFrameOfReferenceSequence") or []:
+            for study in frame.get("RTReferencedStudySequence") or []:
+                for series in study.get("RTReferencedSeriesSequence") or []:
+                    if series.get("SeriesInstanceUID"):
+                        return str(series.SeriesInstanceUID)
+        return ""
+
+    @staticmethod
+    def writeFilteredStructureSet(source_path, target_path, roi_numbers, new_uids=False):
+        """Writes a copy of an RTSTRUCT that contains only the given ROIs. Contour points are copied unchanged.
+        The source file is never modified."""
+        import pydicom
+        from pydicom.uid import generate_uid
+        keep = {int(n) for n in roi_numbers}
+        ds = pydicom.dcmread(source_path, force=True)
+        for keyword, number_keyword in (("StructureSetROISequence", "ROINumber"),
+                                        ("ROIContourSequence", "ReferencedROINumber"),
+                                        ("RTROIObservationsSequence", "ReferencedROINumber")):
+            if keyword in ds:
+                items = [item for item in getattr(ds, keyword)
+                         if number_keyword in item and int(getattr(item, number_keyword)) in keep]
+                setattr(ds, keyword, pydicom.sequence.Sequence(items))
+        if new_uids:
+            # Prevents a clash in the subject hierarchy with the structure set that is already loaded
+            ds.SeriesInstanceUID = generate_uid()
+            ds.SOPInstanceUID = generate_uid()
+            if getattr(ds, "file_meta", None) and "MediaStorageSOPInstanceUID" in ds.file_meta:
+                ds.file_meta.MediaStorageSOPInstanceUID = ds.SOPInstanceUID
+        ds.save_as(target_path)
+
+    def loadCtSeries(self, files):
+        plugin = slicer.modules.dicomPlugins["DICOMScalarVolumePlugin"]()
+        loadables = plugin.examineForImport([list(files)])
+        if not loadables:
+            raise RuntimeError("The CT series could not be read.")
+        node = plugin.load(max(loadables, key=lambda l: (l.confidence, bool(l.selected))))
+        if not node:
+            raise RuntimeError("The CT series could not be loaded.")
+        return node
+
+    def loadRtFile(self, path, node_class):
+        """Loads one RT file through SlicerRT and returns the new node of the given class."""
+        previous = {n.GetID() for n in slicer.util.getNodesByClass(node_class)}
+        plugin = slicer.modules.dicomPlugins["DicomRtImportExportPlugin"]()
+        loadables = plugin.examineForImport([[path]])
+        if not loadables or not plugin.load(loadables[0]):
+            raise RuntimeError(f"SlicerRT could not load the file {os.path.basename(path)}.")
+        new_nodes = [n for n in slicer.util.getNodesByClass(node_class) if n.GetID() not in previous]
+        return new_nodes[-1] if new_nodes else None
+
+    def loadedRoiNumbers(self, segmentation_node):
+        numbers = set()
+        segmentation = segmentation_node.GetSegmentation()
+        for i in range(segmentation.GetNumberOfSegments()):
+            tag = vtk.reference("")
+            if segmentation.GetNthSegment(i).GetTag(self.ROI_NUMBER_TAG, tag):
+                numbers.add(int(tag.get()))
+        return numbers
+
+    def loadStructures(self, path, roi_numbers, new_uids=False):
+        """Loads only the given ROIs. SlicerRT builds the surfaces exactly as in a normal load.
+        Returns (segmentation node, names of the ROIs that produced no segment)."""
+        import shutil
+        import tempfile
+        names = {r["number"]: r["name"] for r in self.readRoiList(path)}
+        temp_dir = tempfile.mkdtemp(prefix="RadReirradiation_")
+        try:
+            temp_path = os.path.join(temp_dir, "RS.dcm")
+            self.writeFilteredStructureSet(path, temp_path, roi_numbers, new_uids)
+            node = self.loadRtFile(temp_path, "vtkMRMLSegmentationNode")
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        if node is None:
+            raise RuntimeError("None of the selected structures contains contours.")
+        loaded = self.loadedRoiNumbers(node)
+        return node, [names.get(n, str(n)) for n in roi_numbers if n not in loaded]
+
+    def addStructures(self, target_node, path, roi_numbers):
+        """Loads more ROIs of the same RTSTRUCT into a segmentation that is already in the scene."""
+        temp_node, missing = self.loadStructures(path, roi_numbers, new_uids=True)
+        try:
+            source = temp_node.GetSegmentation()
+            target = target_node.GetSegmentation()
+            registered = target_node.GetName().endswith("_REGISTERED")
+            for i in range(source.GetNumberOfSegments()):
+                segment = slicer.vtkSegment()
+                segment.DeepCopy(source.GetNthSegment(i))
+                if registered:
+                    # Same naming used by the registration step for the structures of RT1
+                    segment.SetName(segment.GetName() + "_PREV")
+                if not target.AddSegment(segment, target.GenerateUniqueSegmentID("Segment")):
+                    raise RuntimeError(f"Structure {segment.GetName()} could not be added.")
+        finally:
+            if temp_node.GetDisplayNode():
+                slicer.mrmlScene.RemoveNode(temp_node.GetDisplayNode())
+            slicer.mrmlScene.RemoveNode(temp_node)
+        return missing
+
+    def listPatients(self):
+        """Returns [(patient key, display name)] from the DICOM database."""
+        db = slicer.dicomDatabase
+        patients = []
+        for patient in db.patients():
+            file = next((f for study in db.studiesForPatient(patient) for series in db.seriesForStudy(study)
+                         for f in db.filesForSeries(series)[:1]), None)
+            if file:
+                name = db.fileValue(file, "0010,0010").replace("^", " ").strip() or "No name"
+                patients.append((patient, f"{name} ({db.fileValue(file, '0010,0020')})"))
+        return sorted(patients, key=lambda p: p[1].lower())
+
+    def listStudies(self, patient):
+        """Returns the studies of a patient sorted by date, with their CT, RTSTRUCT and RTDOSE objects."""
+        db = slicer.dicomDatabase
+        studies = []
+        for study_uid in db.studiesForPatient(patient):
+            study = {"date": "", "description": "", "CT": [], "RS": [], "DOSE": []}
+            for series_uid in db.seriesForStudy(study_uid):
+                files = [f for f in db.filesForSeries(series_uid) if f]
+                if not files:
+                    continue
+                study["date"] = study["date"] or db.fileValue(files[0], "0008,0020")
+                study["description"] = study["description"] or db.fileValue(files[0], "0008,1030")
+                modality = db.fileValue(files[0], "0008,0060")
+                description = db.fileValue(files[0], "0008,103E") or "No description"
+                if modality == "CT":
+                    study["CT"].append({"uid": series_uid, "files": files, "frame": db.fileValue(files[0], "0020,0052"),
+                                        "label": f"{description} ({len(files)} images)"})
+                elif modality in ("RTSTRUCT", "RTDOSE"):
+                    # A series can contain several RT objects, each one in its own file
+                    for file in files:
+                        item = {"file": file, "uid": db.fileValue(file, "0008,0018"),
+                                "frame": db.fileValue(file, "0020,0052")}
+                        if modality == "RTSTRUCT":
+                            item["label"] = db.fileValue(file, "3006,0002") or description
+                            study["RS"].append(item)
+                        else:
+                            item["label"] = self._doseLabel(file, description)
+                            study["DOSE"].append(item)
+            if study["CT"] or study["RS"] or study["DOSE"]:
+                studies.append(study)
+        return sorted(studies, key=lambda s: s["date"])
+
+    @staticmethod
+    def _doseLabel(path, description):
+        """Dose description with plan label and summation type, so that similar doses can be told apart."""
+        import pydicom
+        parts = [description]
+        try:
+            ds = pydicom.dcmread(path, force=True, stop_before_pixels=True)
+            plans = ds.get("ReferencedRTPlanSequence") or []
+            plan_path = slicer.dicomDatabase.fileForInstance(str(plans[0].ReferencedSOPInstanceUID)) if plans else ""
+            if plan_path:
+                parts.append(f"Plan: {slicer.dicomDatabase.fileValue(plan_path, '300A,0002')}")
+            if ds.get("DoseSummationType"):
+                parts.append(str(ds.DoseSummationType))
+        except Exception as e:
+            logging.warning(f"Could not read the dose header: {e}")
+        return " | ".join(parts)
+
     def runFastRegistration(self, fixed_ct, moving_ct, moving_dose, fixed_dose, use_deformable=False, use_affine=False,
                             manual_transform=None, use_manual_only=False, moving_boost_dose=None):
         # ==========================================================
@@ -3803,6 +4173,330 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
         display_node.SetUpperThreshold(dosis_max if hide_above else max(dosis_absoluta_max, dosis_max))
 
 
+class _StructureChecklist:
+    """List of structures with check boxes, name filter and quick selection buttons."""
+
+    def __init__(self):
+        self.rois = []
+        self.widget = qt.QWidget()
+        layout = qt.QVBoxLayout(self.widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.filter_edit = qt.QLineEdit()
+        self.filter_edit.setPlaceholderText("Filter structures...")
+        self.filter_edit.connect('textChanged(QString)', self._applyFilter)
+        layout.addWidget(self.filter_edit)
+        self.list_widget = qt.QListWidget()
+        self.list_widget.setMinimumHeight(220)
+        layout.addWidget(self.list_widget)
+        buttons = qt.QHBoxLayout()
+        self._buttons = []
+        for text, rule in (("All", lambda roi: True), ("None", lambda roi: False),
+                           ("Suggested", lambda roi: not roi["bulky"])):
+            button = qt.QPushButton(text)
+            button.setAutoDefault(False)
+            button.connect('clicked(bool)', lambda checked=False, rule=rule: self._check(rule))
+            buttons.addWidget(button)
+            self._buttons.append(button)
+        layout.addLayout(buttons)
+
+    def setRois(self, rois, check_suggested=True):
+        self.rois = list(rois)
+        self.filter_edit.setText("")
+        self.list_widget.clear()
+        for roi in self.rois:
+            self.list_widget.addItem(roi["name"])
+        self._check(lambda roi: check_suggested and not roi["bulky"])
+
+    def _check(self, rule):
+        for row, roi in enumerate(self.rois):
+            self.list_widget.item(row).setCheckState(qt.Qt.Checked if rule(roi) else qt.Qt.Unchecked)
+
+    def _applyFilter(self, text):
+        for row, roi in enumerate(self.rois):
+            self.list_widget.setRowHidden(row, text.lower() not in roi["name"].lower())
+
+    def selectedNumbers(self):
+        return [roi["number"] for row, roi in enumerate(self.rois)
+                if self.list_widget.item(row).checkState() == qt.Qt.Checked]
+
+
+def _formatDicomDate(date):
+    return f"{date[:4]}-{date[4:6]}-{date[6:]}" if date and len(date) == 8 else (date or "Unknown")
+
+
+class _TreatmentPanel:
+    """Selection of study, CT, RTSTRUCT, structures and doses for one treatment (RT1 or RT2)."""
+
+    def __init__(self, title, logic):
+        self.logic = logic
+        self.studies = []
+        self.cts = []
+        self.structs = []
+        self.doses = []
+        self.reference_ct_uid = ""
+        self.group = qt.QGroupBox(title)
+        layout = qt.QFormLayout(self.group)
+        self.study_combo = self._combo(layout, "Study:", self._onStudyChanged)
+        self.struct_combo = self._combo(layout, "RTSTRUCT:", self._onStructChanged)
+        self.ct_combo = self._combo(layout, "CT:")
+        self.dose_combo = self._combo(layout, "Dose:")
+        self.boost_combo = self._combo(layout, "Boost dose:")
+        self.checklist = _StructureChecklist()
+        layout.addRow(qt.QLabel("Structures to load:"))
+        layout.addRow(self.checklist.widget)
+
+    @staticmethod
+    def _combo(layout, label, callback=None):
+        combo = qt.QComboBox()
+        combo.setMinimumContentsLength(28)
+        combo.setSizeAdjustPolicy(qt.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        if callback:
+            combo.connect('currentIndexChanged(int)', callback)
+        layout.addRow(label, combo)
+        return combo
+
+    @staticmethod
+    def _fill(combo, labels, index):
+        combo.blockSignals(True)
+        combo.clear()
+        for label in labels:
+            combo.addItem(label)
+        combo.setCurrentIndex(index)
+        combo.blockSignals(False)
+
+    def setStudies(self, all_studies, use_newest):
+        self.studies = [s for s in all_studies if s["RS"] or s["DOSE"]]
+        index = len(self.studies) - 1 if use_newest else min(0, len(self.studies) - 1)
+        # The CT can belong to a different study than the plan, so all the CTs of the patient are offered
+        self.cts = [dict(ct, label=f"{_formatDicomDate(s['date'])} | {ct['label']}", study=s)
+                    for s in all_studies for ct in s["CT"]]
+        self._fill(self.ct_combo, ["-- Select --"] + [ct["label"] for ct in self.cts], 0)
+        self._fill(self.study_combo,
+                   [f"{_formatDicomDate(s['date'])}  {s['description']}" for s in self.studies], index)
+        self._onStudyChanged()
+
+    def _onStudyChanged(self, *args):
+        index = self.study_combo.currentIndex
+        study = self.studies[index] if 0 <= index < len(self.studies) else {"RS": [], "DOSE": []}
+        self.structs, self.doses = study["RS"], study["DOSE"]
+        self._fill(self.struct_combo, ["None"] + [s["label"] for s in self.structs], len(self.structs))
+        # Clinical fail-safe: with several doses the user must choose the base dose
+        dose_labels = [d["label"] for d in self.doses]
+        self._fill(self.dose_combo, ["-- Select --"] + dose_labels, 1 if len(self.doses) == 1 else 0)
+        self._fill(self.boost_combo, ["None"] + dose_labels, 0)
+        self._onStructChanged()
+
+    def _onStructChanged(self, *args):
+        rs = self._current(self.struct_combo, self.structs)
+        rois = []
+        self.reference_ct_uid = ""
+        if rs:
+            try:
+                rois = self.logic.readRoiList(rs["file"])
+                self.reference_ct_uid = self.logic.referencedCtSeriesUid(rs["file"])
+            except Exception as e:
+                logging.exception("Could not read the RTSTRUCT")
+                slicer.util.warningDisplay(f"The RTSTRUCT could not be read:\n{str(e)}", windowTitle="Fast Load")
+        self.checklist.setRois(rois)
+
+        index = self.study_combo.currentIndex
+        study = self.studies[index] if 0 <= index < len(self.studies) else None
+        same_study = [i for i, ct in enumerate(self.cts) if ct["study"] is study]
+        referenced = [i for i, ct in enumerate(self.cts) if ct["uid"] == self.reference_ct_uid]
+        if referenced:
+            ct_index = referenced[0] + 1
+        elif len(same_study) == 1:
+            ct_index = same_study[0] + 1
+        else:
+            ct_index = 0
+        self.ct_combo.setCurrentIndex(ct_index)
+
+    @staticmethod
+    def _current(combo, items):
+        """Selected item, or None for the first entry ('None' / '-- Select --')."""
+        index = combo.currentIndex - 1
+        return items[index] if 0 <= index < len(items) else None
+
+    def selection(self):
+        result = {"CT": self._current(self.ct_combo, self.cts), "RS": None,
+                  "DOSE": self._current(self.dose_combo, self.doses),
+                  "BOOST": self._current(self.boost_combo, self.doses), "date": "Unknown", "raw_date": ""}
+        index = self.study_combo.currentIndex
+        if 0 <= index < len(self.studies):
+            result["raw_date"] = self.studies[index]["date"]
+            result["date"] = _formatDicomDate(result["raw_date"])
+        rs = self._current(self.struct_combo, self.structs)
+        numbers = self.checklist.selectedNumbers()
+        if rs and numbers:
+            result["RS"] = dict(rs, rois=numbers)
+        return result
+
+    def problems(self, label, selected):
+        """Returns (errors, warnings) of the current selection."""
+        errors, warnings = [], []
+        ct, dose, boost = selected["CT"], selected["DOSE"], selected["BOOST"]
+        if not ct:
+            errors.append(f"{label}: select a CT.")
+        if not dose:
+            errors.append(f"{label}: select a dose.")
+        if dose and boost and dose["file"] == boost["file"]:
+            errors.append(f"{label}: the base dose and the boost dose are the same file.")
+        if ct and selected["RS"] and self.reference_ct_uid and ct["uid"] != self.reference_ct_uid:
+            warnings.append(f"{label}: the structures were contoured on a different CT.")
+        for name, item in (("dose", dose), ("boost dose", boost)):
+            if ct and item and ct["frame"] and item["frame"] and ct["frame"] != item["frame"]:
+                warnings.append(f"{label}: the {name} and the CT have different frames of reference.")
+        return errors, warnings
+
+
+class _BaseDialog:
+    def __init__(self, title, ok_text):
+        self.selection = None
+        self.dialog = qt.QDialog(slicer.util.mainWindow())
+        self.dialog.setWindowTitle(title)
+        self.layout = qt.QVBoxLayout(self.dialog)
+        self._button_row = qt.QHBoxLayout()
+        self.ok_button = qt.QPushButton(ok_text)
+        self.ok_button.setDefault(True)
+        self.ok_button.connect('clicked(bool)', self._onAccept)
+        self.cancel_button = qt.QPushButton("Cancel")
+        self.cancel_button.setAutoDefault(False)
+        self.cancel_button.connect('clicked(bool)', lambda checked=False: self.dialog.reject())
+        self._button_row.addStretch(1)
+        self._button_row.addWidget(self.cancel_button)
+        self._button_row.addWidget(self.ok_button)
+
+    def exec_(self):
+        self.layout.addLayout(self._button_row)
+        accepted = bool(self.dialog.exec_())
+        self.dialog.deleteLater()
+        return accepted
+
+
+class _FastLoadDialog(_BaseDialog):
+    """Chooses, from the DICOM database, what is loaded for RT1 and RT2."""
+
+    def __init__(self, logic):
+        _BaseDialog.__init__(self, "Fast Load: Select Data and Structures", "Load")
+        self.logic = logic
+        self.patients = []
+
+        top = qt.QHBoxLayout()
+        top.addWidget(qt.QLabel("Patient:"))
+        self.patient_combo = qt.QComboBox()
+        self.patient_combo.connect('currentIndexChanged(int)', self._onPatientChanged)
+        top.addWidget(self.patient_combo, 1)
+        self.import_button = qt.QPushButton("Import DICOM Folder...")
+        self.import_button.setAutoDefault(False)
+        self.import_button.setToolTip(
+            "Adds a folder exported from the TPS to the DICOM database.\n"
+            "The files are linked, not copied: keep the folder until the analysis is finished.")
+        self.import_button.connect('clicked(bool)', self._onImportClicked)
+        top.addWidget(self.import_button)
+        self.layout.addLayout(top)
+
+        panels = qt.QHBoxLayout()
+        self.prev_panel = _TreatmentPanel("RT1: Previous Treatment (Moving)", logic)
+        self.curr_panel = _TreatmentPanel("RT2: Current Plan (Fixed)", logic)
+        panels.addWidget(self.prev_panel.group)
+        panels.addWidget(self.curr_panel.group)
+        self.layout.addLayout(panels)
+        hint = qt.QLabel("Large structures such as body, skin, couch and rings are unchecked by default because they "
+                         "take the longest to load. Check them only if you need them in the analysis.")
+        hint.setWordWrap(True)
+        self.layout.addWidget(hint)
+        self._refreshPatients()
+
+    def _refreshPatients(self, preferred=None):
+        self.patients = self.logic.listPatients()
+        keys = [key for key, _ in self.patients]
+        _TreatmentPanel._fill(self.patient_combo, [name for _, name in self.patients],
+                              keys.index(preferred) if preferred in keys else (0 if keys else -1))
+        self._onPatientChanged()
+
+    def _onPatientChanged(self, *args):
+        index = self.patient_combo.currentIndex
+        studies = []
+        qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
+        try:
+            if 0 <= index < len(self.patients):
+                studies = self.logic.listStudies(self.patients[index][0])
+        finally:
+            qt.QApplication.restoreOverrideCursor()
+        # Oldest study as RT1 and newest as RT2
+        self.prev_panel.setStudies(studies, use_newest=False)
+        self.curr_panel.setStudies(studies, use_newest=True)
+
+    def _onImportClicked(self, *args):
+        folder = qt.QFileDialog.getExistingDirectory(self.dialog, "Select the DICOM folder exported from the TPS")
+        if not folder:
+            return
+        from DICOMLib import DICOMUtils
+        index = self.patient_combo.currentIndex
+        current = self.patients[index][0] if 0 <= index < len(self.patients) else None
+        before = {key for key, _ in self.patients}
+        qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
+        try:
+            imported = DICOMUtils.importDicom(folder)
+        finally:
+            qt.QApplication.restoreOverrideCursor()
+        if not imported:
+            slicer.util.warningDisplay("The folder could not be imported.", windowTitle="Fast Load")
+        new = [p for p in slicer.dicomDatabase.patients() if p not in before]
+        self._refreshPatients(new[0] if new else current)
+
+    def _onAccept(self, *args):
+        prev, curr = self.prev_panel.selection(), self.curr_panel.selection()
+        errors, warnings = [], []
+        for panel, label, selected in ((self.prev_panel, "RT1", prev), (self.curr_panel, "RT2", curr)):
+            panel_errors, panel_warnings = panel.problems(label, selected)
+            errors += panel_errors
+            warnings += panel_warnings
+        if prev["CT"] and curr["CT"] and prev["CT"]["uid"] == curr["CT"]["uid"]:
+            errors.append("RT1 and RT2 cannot use the same CT.")
+        prev_doses = {d["file"] for d in (prev["DOSE"], prev["BOOST"]) if d}
+        curr_doses = {d["file"] for d in (curr["DOSE"], curr["BOOST"]) if d}
+        if prev_doses & curr_doses:
+            errors.append("The same dose is selected in RT1 and RT2.")
+        if prev["RS"] and curr["RS"] and prev["RS"]["file"] == curr["RS"]["file"]:
+            errors.append("The same RTSTRUCT is selected in RT1 and RT2.")
+        if not prev["RS"] and not curr["RS"]:
+            errors.append("Select at least one structure.")
+        if errors:
+            slicer.util.warningDisplay("\n".join(errors), windowTitle="Check the Selection", parent=self.dialog)
+            return
+        if prev["raw_date"] and curr["raw_date"] and prev["raw_date"] > curr["raw_date"]:
+            warnings.append(f"RT1 (Previous) date {prev['date']} is later than RT2 (Current) date {curr['date']}.")
+        if warnings and not slicer.util.confirmYesNoDisplay(
+                "\n".join(warnings) + "\n\nContinue anyway?", windowTitle="Check the Selection",
+                parent=self.dialog):
+            return
+        self.selection = {"PREV": prev, "CURR": curr, "patient": self.patients[self.patient_combo.currentIndex][1]}
+        self.dialog.accept()
+
+
+class _AddStructuresDialog(_BaseDialog):
+    """Chooses the remaining structures of the RTSTRUCTs that are already loaded."""
+
+    def __init__(self, groups):
+        _BaseDialog.__init__(self, "Add Structures", "Add")
+        row = qt.QHBoxLayout()
+        self.checklists = []
+        for label, rois in groups:
+            group = qt.QGroupBox(label)
+            group_layout = qt.QVBoxLayout(group)
+            checklist = _StructureChecklist()
+            checklist.setRois(rois, check_suggested=False)
+            group_layout.addWidget(checklist.widget)
+            row.addWidget(group)
+            self.checklists.append(checklist)
+        self.layout.addLayout(row)
+
+    def _onAccept(self, *args):
+        self.selection = [checklist.selectedNumbers() for checklist in self.checklists]
+        self.dialog.accept()
+
+
 class _DvhWheelZoomFilter(qt.QObject):
     """Intercepta la rueda del ratón en la vista del DVH para usar un zoom acotado."""
 
@@ -3828,4 +4522,60 @@ class RadReirradiationTest(ScriptedLoadableModuleTest):
         slicer.mrmlScene.Clear()
 
     def runTest(self):
-        pass
+        self.setUp()
+        self.test_filteredStructureSet()
+
+    def test_filteredStructureSet(self):
+        """The filtered RTSTRUCT keeps only the chosen ROIs, with identical contours, and leaves the source intact."""
+        import shutil
+        import tempfile
+        import pydicom
+        from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
+        from pydicom.uid import ExplicitVRLittleEndian, generate_uid
+
+        structures = [(1, "BODY", "EXTERNAL"), (2, "Spinal Cord", "ORGAN"), (7, "PTV_60", "PTV"), (9, "z_Ring", "")]
+        meta = FileMetaDataset()
+        meta.MediaStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.481.3"
+        meta.MediaStorageSOPInstanceUID = generate_uid()
+        meta.TransferSyntaxUID = ExplicitVRLittleEndian
+        ds = FileDataset(None, {}, file_meta=meta, preamble=b"\0" * 128)
+        ds.SOPClassUID, ds.SOPInstanceUID = meta.MediaStorageSOPClassUID, meta.MediaStorageSOPInstanceUID
+        ds.SeriesInstanceUID, ds.Modality = generate_uid(), "RTSTRUCT"
+        ds.StructureSetROISequence, ds.ROIContourSequence, ds.RTROIObservationsSequence = [], [], []
+        for number, name, roi_type in structures:
+            roi, contours, contour, observation = Dataset(), Dataset(), Dataset(), Dataset()
+            roi.ROINumber, roi.ROIName = number, name
+            contour.ContourGeometricType, contour.NumberOfContourPoints = "CLOSED_PLANAR", 3
+            contour.ContourData = [f"{number}.123456", "0", "0", "10", "0", "0", "10", "10.5", "0"]
+            contours.ReferencedROINumber, contours.ContourSequence = number, [contour]
+            observation.ObservationNumber, observation.ReferencedROINumber = number, number
+            observation.RTROIInterpretedType = roi_type
+            ds.StructureSetROISequence.append(roi)
+            ds.ROIContourSequence.append(contours)
+            ds.RTROIObservationsSequence.append(observation)
+
+        logic = RadReirradiationLogic
+        folder = tempfile.mkdtemp()
+        try:
+            source, target = os.path.join(folder, "source.dcm"), os.path.join(folder, "target.dcm")
+            ds.save_as(source)
+            with open(source, "rb") as f:
+                source_bytes = f.read()
+            self.assertEqual([(r["number"], r["bulky"]) for r in logic.readRoiList(source)],
+                             [(1, True), (2, False), (7, False), (9, True)])
+            logic.writeFilteredStructureSet(source, target, [2, 7])
+            result = pydicom.dcmread(target)
+            self.assertEqual(result.SOPInstanceUID, ds.SOPInstanceUID)
+            self.assertEqual([r.ROIName for r in result.StructureSetROISequence], ["Spinal Cord", "PTV_60"])
+            self.assertEqual([r.ReferencedROINumber for r in result.ROIContourSequence], [2, 7])
+            self.assertEqual([r.ReferencedROINumber for r in result.RTROIObservationsSequence], [2, 7])
+            for before, after in zip(ds.ROIContourSequence[1:3], result.ROIContourSequence):
+                self.assertEqual(before.ContourSequence[0].ContourData, after.ContourSequence[0].ContourData)
+            logic.writeFilteredStructureSet(source, target, [1], new_uids=True)
+            result = pydicom.dcmread(target)
+            self.assertNotEqual(result.SeriesInstanceUID, ds.SeriesInstanceUID)
+            self.assertEqual(result.file_meta.MediaStorageSOPInstanceUID, result.SOPInstanceUID)
+            with open(source, "rb") as f:
+                self.assertEqual(source_bytes, f.read())
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)

@@ -16,6 +16,7 @@ Version 3.1 focuses on dose visualization, DVH usability (especially for brachyt
 - **DVH legend outside the plot:** The legend is placed on the right side, outside the curves, with font size adapted to the number of structures (options: right side, inside, hidden).
 - **Reliable DVH tooltips:** Dose/volume values now appear when hovering any part of a curve, including steep fall-offs.
 - **Smart DICOM Loader fix:** With 3 or more studies, choosing the RT1/RT2 dates in the *Multiple Studies Detected* dialog now loads the data correctly (it previously did nothing). A warning is shown if the RT1 date is later than RT2.
+- **Fast Load with structure selection:** New button in Panel 1 that loads the CT, the dose and only the structures you choose for RT1 and RT2, and assigns them automatically. Unused structures (body, couch, rings...) no longer slow down the loading.
 - **New Analysis (Clear All Data):** New button in Panel 1 that clears the whole scene, frees memory and resets every panel before loading a new patient. Panels also reset on *File > Close Scene*. If several patients are loaded, Auto-match and Manual-match offer to remove the other patients and previous results.
 
 ## 🚀 What's New in Version 3.0 (Major Clinical Update)
@@ -165,6 +166,18 @@ Launching the Module:
 **2. Panel 1: Load Reirradiation Data**
 
 Launch the **RadReirradiation** module. If data from a previous analysis is still loaded, click **New Analysis (Clear All Data)** first: it clears the scene, frees memory and resets every panel. Then load the new patient from the DICOM browser.
+
+**Option A: Fast Load (recommended for large structure sets)**
+
+SlicerRT builds a 3D surface for every structure of an RTSTRUCT while loading it, even for structures that are never analyzed. **Fast Load: Select Data and Structures** loads only the ones you need. It replaces the *Load* step of the DICOM browser:
+
+1. Click **Fast Load** and choose the patient. If the DICOM files are not in the Slicer database yet, use **Import DICOM Folder...** (the files are linked, not copied, so keep the folder until the analysis is finished). Include the RT Plans in the folder: the number of fractions is read from them.
+2. Check the study, RTSTRUCT, CT and dose proposed for RT1 (oldest study) and RT2 (newest study). If a study has several doses, you must choose the base dose and, if applicable, the boost dose.
+3. Check the structures to load. Body, skin, couch and rings are unchecked by default. Click **Load**.
+
+The original RTSTRUCT is never modified, and the selected structures are built by SlicerRT with their original contours. If you need another structure later, click **Add Structures**; there is no need to reload the patient. Fast Load clears the scene before loading.
+
+**Option B: Data already loaded from the DICOM browser**
 
 Use the **Load Data: Auto-match (by date)** button to automatically scan the DICOM database, identify the loaded patient, and assign the correct CTs, Doses, and RTSTRUCTs based on chronological order. 
 - If multiple treatment dates are detected, a dialog will prompt you to select the dates to compare (RT1 = previous, RT2 = current). A warning appears if the RT1 date is later than RT2.
