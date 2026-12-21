@@ -2173,16 +2173,29 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         bin_width = max(0.1, dosis_limite_eje / 5000.0)
         dose_bins = np.arange(0, dosis_limite_eje + bin_width, bin_width)
+        # Niveles de volumen (cada 0.5%) para añadir vértices en los tramos casi verticales:
+        # VTK solo muestra el tooltip si el cursor está cerca de un VÉRTICE de la curva,
+        # y en caídas bruscas los puntos de dosis cada 0.1 Gy quedan muy separados en el eje Y.
+        fracciones_volumen = np.arange(0.005, 1.0, 0.005)
         for curva in curvas_a_dibujar:
+            n_total = curva['total']
+            idx_niveles = n_total - np.ceil(fracciones_volumen * n_total).astype(int)
+            idx_niveles = np.clip(idx_niveles, 0, n_total - 1)
+            dosis_niveles = curva['sorted'][idx_niveles]
+            dosis_niveles = dosis_niveles[dosis_niveles <= dosis_limite_eje]
+
+            # Puntos de dosis = rejilla regular + dosis de cada nivel de volumen (ordenados)
+            dosis_puntos = np.unique(np.concatenate([dose_bins, dosis_niveles]))
+
             # Volumen que recibe >= d (DVH acumulado exacto con búsqueda binaria)
-            cum_voxels = curva['total'] - np.searchsorted(curva['sorted'], dose_bins, side='left')
+            cum_voxels = n_total - np.searchsorted(curva['sorted'], dosis_puntos, side='left')
             if is_absolute_volume:
                 curva['vols'] = cum_voxels * voxel_volume_cc
             else:
                 curva['vols'] = (cum_voxels / curva['total']) * 100.0
             # Recortamos los puntos después de que la curva llega a 0 (dejamos uno para cerrar)
             n_validos = int(np.count_nonzero(cum_voxels)) + 1
-            curva['bins'] = dose_bins[:n_validos]
+            curva['bins'] = dosis_puntos[:n_validos]
             curva['vols'] = curva['vols'][:n_validos]
 
         # ==========================================================
