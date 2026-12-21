@@ -709,7 +709,9 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.dvh_clinical_zoom_button.setToolTip(
             "Dose axis up to the clinically relevant dose (ignores small brachytherapy hot spots).")
         self.dvh_full_range_button = qt.QPushButton("Full Dose Range")
-        self.dvh_full_range_button.setToolTip("Dose axis from 0 to the maximum dose of the visible structures.")
+        self.dvh_full_range_button.setToolTip(
+            "Dose axis up to the D0.1% of the hottest structure (+20%).\n"
+            "Near-source brachytherapy voxels (thousands of Gy) are excluded so curves stay readable.")
         dvhZoomLayout = qt.QHBoxLayout()
         dvhZoomLayout.addWidget(self.dvh_clinical_zoom_button)
         dvhZoomLayout.addWidget(self.dvh_full_range_button)
@@ -2128,18 +2130,12 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     # Guardamos los voxeles en la "bolsa gigante" para el zoom inteligente
                     arrays_visibles.append(organ_dose_values)
 
-                    # La curva se calcula COMPLETA hasta la dosis máxima real del órgano
-                    # (sin recortes artificiales): el zoom clínico se hace con el eje X.
-                    max_dose = float(np.max(organ_dose_values))
-                    bin_width = max(0.1, max_dose / 5000.0)  # Limita puntos en braquiterapia (dosis muy altas)
-                    bins = np.arange(0, max_dose + 2 * bin_width, bin_width)
-                    hist, _ = np.histogram(organ_dose_values, bins=bins)
-                    cum_voxels = np.cumsum(hist[::-1])[::-1]
-
-                    if is_absolute_volume:
-                        cum_vol_final = cum_voxels * voxel_volume_cc
-                    else:
-                        cum_vol_final = (cum_voxels / total_voxels) * 100.0
+                    # Guardamos los valores ordenados: la curva se construye después, cuando
+                    # conocemos el rango de dosis clínicamente relevante de todas las estructuras.
+                    sorted_values = np.sort(organ_dose_values)
+                    max_dose = float(sorted_values[-1])
+                    # D0.1%: excluye los pocos vóxeles singulares pegados a las fuentes de braquiterapia
+                    d_01pct = float(np.percentile(sorted_values, 99.9))
 
                     segment_name = segmentation.GetSegment(segment_id).GetName()
                     color = segmentation.GetSegment(segment_id).GetColor()
@@ -2147,9 +2143,10 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     curvas_a_dibujar.append({
                         'name': segment_name,
                         'color': color,
-                        'bins': bins,
-                        'vols': cum_vol_final,
-                        'max': max_dose
+                        'sorted': sorted_values,
+                        'total': total_voxels,
+                        'max': max_dose,
+                        'd01': d_01pct
                     })
 
         if not arrays_visibles:
@@ -2166,6 +2163,27 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # y nos anclamos exactamente en la dosis clínica relevante (OARs y PTV).
         dosis_zoom_clinico = float(np.percentile(pool_global, 95)) * 1.25  # 25% de espacio a la derecha
         dosis_zoom_clinico = max(1.0, min(dosis_zoom_clinico, dosis_max_global * 1.05))
+
+        # Límite máximo del eje de dosis: D0.1% de la estructura más caliente (+20%).
+        # En braquiterapia los vóxeles junto a la fuente pueden llegar a miles de Gy y aplastarían
+        # todas las curvas; por encima de este límite la curva se corta (sin caída artificial a 0).
+        dosis_limite_eje = max(c['d01'] for c in curvas_a_dibujar) * 1.2
+        dosis_limite_eje = min(dosis_limite_eje, dosis_max_global * 1.05)
+        dosis_limite_eje = max(dosis_limite_eje, dosis_zoom_clinico)
+
+        bin_width = max(0.1, dosis_limite_eje / 5000.0)
+        dose_bins = np.arange(0, dosis_limite_eje + bin_width, bin_width)
+        for curva in curvas_a_dibujar:
+            # Volumen que recibe >= d (DVH acumulado exacto con búsqueda binaria)
+            cum_voxels = curva['total'] - np.searchsorted(curva['sorted'], dose_bins, side='left')
+            if is_absolute_volume:
+                curva['vols'] = cum_voxels * voxel_volume_cc
+            else:
+                curva['vols'] = (cum_voxels / curva['total']) * 100.0
+            # Recortamos los puntos después de que la curva llega a 0 (dejamos uno para cerrar)
+            n_validos = int(np.count_nonzero(cum_voxels)) + 1
+            curva['bins'] = dose_bins[:n_validos]
+            curva['vols'] = curva['vols'][:n_validos]
 
         # ==========================================================
         # 3. DIBUJAR LA GRÁFICA EN SLICER
@@ -2188,7 +2206,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             vol_col.SetName("Volume")
 
             # Llenamos la tabla con la curva completa
-            for d, v in zip(curva['bins'][:-1], curva['vols']):
+            for d, v in zip(curva['bins'], curva['vols']):
                 dose_col.InsertNextValue(d)
                 vol_col.InsertNextValue(v)
             if len(curva['vols']) > 0:
@@ -2223,7 +2241,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             y_limite = max(0.1, max_volumen_eje * 1.05)
         else:
             y_limite = 105.0
-        self._dvh_x_limit = dosis_max_global * 1.05
+        self._dvh_x_limit = dosis_limite_eje
         self._dvh_y_limit = y_limite
         self._dvh_clinical_x = dosis_zoom_clinico
 
@@ -2242,7 +2260,12 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         self.applyDvhLegendStyle()
 
-        slicer.util.showStatusMessage("DVH Successfully generated with Intelligent Volumetric Zoom!")
+        if dosis_max_global > dosis_limite_eje:
+            slicer.util.showStatusMessage(
+                f"DVH generated. Dose axis limited to {dosis_limite_eje:.1f} Gy "
+                f"(absolute Dmax {dosis_max_global:.1f} Gy, near-source voxels excluded).")
+        else:
+            slicer.util.showStatusMessage("DVH Successfully generated with Intelligent Volumetric Zoom!")
 
     # ==========================================================
     # DVH: LEYENDA, ZOOM Y LÍMITES DE NAVEGACIÓN
