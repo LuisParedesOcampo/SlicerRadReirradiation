@@ -922,34 +922,42 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
             prev_date_raw = studies_dict[prev_study_id]
             curr_date_raw = studies_dict[curr_study_id]
+
+            if prev_date_raw > curr_date_raw:
+                if not slicer.util.confirmYesNoDisplay(
+                        f"RT1 (Previous) date {format_dicom_date(prev_date_raw)} is later than "
+                        f"RT2 (Current) date {format_dicom_date(curr_date_raw)}.\n\nContinue anyway?",
+                        windowTitle="Check Study Dates"):
+                    return
         else:
             prev_study_id, prev_date_raw = sorted_studies[0]
             curr_study_id, curr_date_raw = sorted_studies[-1]
 
-            # =======================================================
-            # PASO 4: Ordenar, Etiquetar y Asignar
-            # =======================================================
-            prev_date_str = format_dicom_date(prev_date_raw)
-            curr_date_str = format_dicom_date(curr_date_raw)
+        # =======================================================
+        # PASO 4: Ordenar, Etiquetar y Asignar
+        # (Fuera del if/else: aplica tanto a 2 estudios como a la selección de fechas con 3 o más)
+        # =======================================================
+        prev_date_str = format_dicom_date(prev_date_raw)
+        curr_date_str = format_dicom_date(curr_date_raw)
 
-            self.rt1_groupBox.setTitle(f"RT1: Previous Treatment (Moving)  [ {patient_name} | Date: {prev_date_str} ]")
-            self.rt2_groupBox.setTitle(f"RT2: Current Plan (Fixed)  [ {patient_name} | Date: {curr_date_str} ]")
+        self.rt1_groupBox.setTitle(f"RT1: Previous Treatment (Moving)  [ {patient_name} | Date: {prev_date_str} ]")
+        self.rt2_groupBox.setTitle(f"RT2: Current Plan (Fixed)  [ {patient_name} | Date: {curr_date_str} ]")
 
-            self._tagNodesInStudy(shNode, prev_study_id, "PREV")
-            self._tagNodesInStudy(shNode, curr_study_id, "CURR")
+        self._tagNodesInStudy(shNode, prev_study_id, "PREV")
+        self._tagNodesInStudy(shNode, curr_study_id, "CURR")
 
-            # Asignación de RT1 (Previo)
-            self._autoSelectLatestNode(self.moving_ct_selector)
-            self._autoSelectDoseNode(self.moving_dose_selector, "PREVIOUS (RT1)")  # <-- Motor de seguridad
-            self._autoSelectLatestNode(self.moving_rtstruct_selector)
+        # Asignación de RT1 (Previo)
+        self._autoSelectLatestNode(self.moving_ct_selector)
+        self._autoSelectDoseNode(self.moving_dose_selector, "PREVIOUS (RT1)")  # <-- Motor de seguridad
+        self._autoSelectLatestNode(self.moving_rtstruct_selector)
 
-            # Asignación de RT2 (Actual)
-            self._autoSelectLatestNode(self.fixed_ct_selector)
-            self._autoSelectDoseNode(self.fixed_dose_selector, "CURRENT (RT2)")  # <-- Motor de seguridad
-            self._autoSelectLatestNode(self.fixed_rtstruct_selector)
+        # Asignación de RT2 (Actual)
+        self._autoSelectLatestNode(self.fixed_ct_selector)
+        self._autoSelectDoseNode(self.fixed_dose_selector, "CURRENT (RT2)")  # <-- Motor de seguridad
+        self._autoSelectLatestNode(self.fixed_rtstruct_selector)
 
-            self.autoSelectLatestRTStruct()
-            slicer.util.showStatusMessage(f"Data isolated for patient: {patient_name}")
+        self.autoSelectLatestRTStruct()
+        slicer.util.showStatusMessage(f"Data isolated for patient: {patient_name}")
     #===============================================================================================================
     def _autoSelectDoseNode(self, selector, study_type):
         """
