@@ -784,18 +784,25 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     def _captureUiDefaults(self):
         """Guarda valores y estado (habilitado) de los controles tal como quedan al crear el módulo."""
         defaults = {}
+
+        def own_enabled(widget):
+            # Solo el estado propio del control: `enabled` también es False cuando lo que está
+            # deshabilitado es el contenedor (p.ej. el grupo del colorwash), y restaurar ese valor
+            # dejaría el control bloqueado para siempre.
+            return not widget.testAttribute(qt.Qt.WA_ForceDisabled)
+
         for attr, w in list(self.__dict__.items()):
             try:
                 if isinstance(w, (qt.QSpinBox, qt.QDoubleSpinBox)):
-                    defaults[attr] = ('value', w.value, w.enabled)
+                    defaults[attr] = ('value', w.value, own_enabled(w))
                 elif isinstance(w, qt.QCheckBox):
-                    defaults[attr] = ('checked', w.checked, w.enabled)
+                    defaults[attr] = ('checked', w.checked, own_enabled(w))
                 elif isinstance(w, ctk.ctkSliderWidget):
-                    defaults[attr] = ('value', w.value, w.enabled)
+                    defaults[attr] = ('value', w.value, own_enabled(w))
                 elif isinstance(w, qt.QLineEdit):
-                    defaults[attr] = ('text', w.text, w.enabled)
+                    defaults[attr] = ('text', w.text, own_enabled(w))
                 elif isinstance(w, qt.QPushButton):
-                    defaults[attr] = ('button', None, w.enabled)
+                    defaults[attr] = ('button', None, own_enabled(w))
             except Exception:
                 pass
         return defaults
