@@ -58,6 +58,16 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # =======================================================
         # BOTONES DE CARGA DE DATOS (Panel 1)
         # =======================================================
+        # Botón para iniciar un análisis nuevo: limpia escena, memoria e interfaz
+        self.new_analysis_button = qt.QPushButton("New Analysis (Clear All Data)")
+        self.new_analysis_button.setStyleSheet(
+            "background-color: #7f8c8d; color: white; padding: 5px; font-weight: bold;")
+        self.new_analysis_button.setToolTip(
+            "Removes ALL data from the scene (CT, doses, structures, registrations, EQD2, DVH),\n"
+            "frees memory and resets every panel. Use it before loading a new patient.")
+        self.new_analysis_button.connect('clicked(bool)', self.onNewAnalysisClicked)
+        loadDataFormLayout.addRow(self.new_analysis_button)
+
         load_buttons_layout = qt.QHBoxLayout()
 
         # Botón Principal (Automático) - Mantenemos la lógica intacta
@@ -548,6 +558,94 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         # Connect button to function
         self.applyButton.connect('clicked(bool)', self.onApplyButton)
+
+        # ==========================================================
+        # 3.2.1 CONTROL DEL COLORWASH DE DOSIS EQD2 (ESTILO ECLIPSE)
+        # ==========================================================
+        colorwashGroupBox = ctk.ctkCollapsibleGroupBox()
+        colorwashGroupBox.title = "Dose Colorwash (Summed EQD2)"
+        parametersFormLayout.addRow(colorwashGroupBox)
+        colorwashFormLayout = qt.QFormLayout(colorwashGroupBox)
+
+        # Slider doble: rango mínimo / máximo visible del colorwash (Gy)
+        self.cw_range_widget = ctk.ctkRangeWidget()
+        self.cw_range_widget.decimals = 1
+        self.cw_range_widget.singleStep = 0.1
+        self.cw_range_widget.minimum = 0.0
+        self.cw_range_widget.maximum = 100.0
+        self.cw_range_widget.setValues(2.0, 100.0)
+        self.cw_range_widget.suffix = " Gy"
+        self.cw_range_widget.setToolTip(
+            "Lower handle: dose below this value is hidden (no color).\n"
+            "Upper handle: dose mapped to the hottest color (red).")
+        colorwashFormLayout.addRow("Dose range (Gy): ", self.cw_range_widget)
+
+        # Opacidad del colorwash sobre el CT
+        self.cw_opacity_slider = ctk.ctkSliderWidget()
+        self.cw_opacity_slider.decimals = 2
+        self.cw_opacity_slider.singleStep = 0.05
+        self.cw_opacity_slider.minimum = 0.0
+        self.cw_opacity_slider.maximum = 1.0
+        self.cw_opacity_slider.value = 0.4
+        colorwashFormLayout.addRow("Opacity: ", self.cw_opacity_slider)
+
+        # Qué hacer con la dosis por encima del máximo
+        self.cw_hide_above_checkbox = qt.QCheckBox("Hide dose above max (instead of showing it in red)")
+        self.cw_hide_above_checkbox.checked = False
+        self.cw_hide_above_checkbox.setToolTip(
+            "Useful in brachytherapy to hide the hot spots around the sources.")
+        colorwashFormLayout.addRow(self.cw_hide_above_checkbox)
+
+        # Dosis de referencia (prescripción) para los ajustes rápidos
+        self.cw_reference_spinbox = qt.QDoubleSpinBox()
+        self.cw_reference_spinbox.setRange(0.0, 1000.0)
+        self.cw_reference_spinbox.setDecimals(2)
+        self.cw_reference_spinbox.setSingleStep(1.0)
+        self.cw_reference_spinbox.setValue(0.0)
+        self.cw_reference_spinbox.setSuffix(" Gy")
+        self.cw_reference_spinbox.setToolTip(
+            "Reference (prescription) dose in EQD2 Gy, used by the '% of Rx' and 'Brachy' presets.")
+        colorwashFormLayout.addRow("Reference dose (EQD2): ", self.cw_reference_spinbox)
+
+        # Porcentajes editables para el preset "% of Rx"
+        self.cw_rx_low_pct = qt.QSpinBox()
+        self.cw_rx_low_pct.setRange(0, 500)
+        self.cw_rx_low_pct.setValue(10)
+        self.cw_rx_low_pct.setSuffix(" %")
+        self.cw_rx_high_pct = qt.QSpinBox()
+        self.cw_rx_high_pct.setRange(1, 1000)
+        self.cw_rx_high_pct.setValue(110)
+        self.cw_rx_high_pct.setSuffix(" %")
+        pctLayout = qt.QHBoxLayout()
+        pctLayout.addWidget(qt.QLabel("from"))
+        pctLayout.addWidget(self.cw_rx_low_pct)
+        pctLayout.addWidget(qt.QLabel("to"))
+        pctLayout.addWidget(self.cw_rx_high_pct)
+        colorwashFormLayout.addRow("'% of Rx' range: ", pctLayout)
+
+        # Botones de ajuste rápido
+        self.cw_auto_button = qt.QPushButton("Auto")
+        self.cw_auto_button.setToolTip("2 Gy to 99.5th percentile x 1.1 (original automatic range).")
+        self.cw_rx_button = qt.QPushButton("% of Rx")
+        self.cw_rx_button.setToolTip("Range set as a percentage of the reference dose (default 10% - 110%).")
+        self.cw_brachy_button = qt.QPushButton("Brachy")
+        self.cw_brachy_button.setToolTip("20% - 200% of the reference dose, hot spots above 200% hidden.")
+        presetsLayout = qt.QHBoxLayout()
+        presetsLayout.addWidget(self.cw_auto_button)
+        presetsLayout.addWidget(self.cw_rx_button)
+        presetsLayout.addWidget(self.cw_brachy_button)
+        colorwashFormLayout.addRow("Presets: ", presetsLayout)
+
+        colorwashGroupBox.enabled = False  # Se habilita cuando existe el EQD2 sumado
+
+        self.cw_range_widget.connect('valuesChanged(double,double)', self.onColorwashChanged)
+        self.cw_hide_above_checkbox.connect('toggled(bool)', self.onColorwashChanged)
+        self.cw_opacity_slider.connect('valueChanged(double)', self.onColorwashOpacityChanged)
+        self.cw_auto_button.connect('clicked(bool)', self.onColorwashPresetAuto)
+        self.cw_rx_button.connect('clicked(bool)', self.onColorwashPresetRx)
+        self.cw_brachy_button.connect('clicked(bool)', self.onColorwashPresetBrachy)
+        self.colorwashGroupBox = colorwashGroupBox
+
         # ==========================================================
         # PANEL 4: ANÁLISIS DOSIMÉTRICO (EQD2 METRICS)
         # ==========================================================
@@ -610,6 +708,25 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.plot_dvh_button.setStyleSheet("background-color: #e67e22; color: white; font-weight: bold; padding: 5px;")
         metricsFormLayout.addRow(self.plot_dvh_button)
 
+        # --- OPCIONES DE VISUALIZACIÓN DEL DVH ---
+        self.dvh_legend_combo = qt.QComboBox()
+        self.dvh_legend_combo.addItems(["Right side (outside plot)", "Inside plot (top right)", "Hidden"])
+        self.dvh_legend_combo.setStyleSheet("background-color: white; color: black;")
+        self.dvh_legend_combo.setToolTip("Where to draw the DVH legend. 'Right side' never covers the curves.")
+        metricsFormLayout.addRow("DVH Legend: ", self.dvh_legend_combo)
+
+        self.dvh_clinical_zoom_button = qt.QPushButton("Clinical Zoom")
+        self.dvh_clinical_zoom_button.setToolTip(
+            "Dose axis up to the clinically relevant dose (ignores small brachytherapy hot spots).")
+        self.dvh_full_range_button = qt.QPushButton("Full Dose Range")
+        self.dvh_full_range_button.setToolTip(
+            "Dose axis up to the D0.1% of the hottest structure (+20%).\n"
+            "Near-source brachytherapy voxels (thousands of Gy) are excluded so curves stay readable.")
+        dvhZoomLayout = qt.QHBoxLayout()
+        dvhZoomLayout.addWidget(self.dvh_clinical_zoom_button)
+        dvhZoomLayout.addWidget(self.dvh_full_range_button)
+        metricsFormLayout.addRow("DVH View: ", dvhZoomLayout)
+
         # --- Botón de Exportación DICOM ---
         self.exportButton = qt.QPushButton("Export EQD2 to DICOM ")
         self.exportButton.toolTip = "Exports the calculated EQD2 dose with the original patient's DICOM tags."
@@ -633,6 +750,9 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # =======================================================
         self.calc_metrics_button.connect('clicked(bool)', self.onCalculateMetrics)
         self.plot_dvh_button.connect('clicked(bool)', self.onGenerateDVH)
+        self.dvh_legend_combo.connect('currentIndexChanged(int)', self.applyDvhLegendStyle)
+        self.dvh_clinical_zoom_button.connect('clicked(bool)', self.onDvhClinicalZoom)
+        self.dvh_full_range_button.connect('clicked(bool)', self.onDvhFullRange)
         self.exportButton.connect('clicked(bool)', self.onExportDICOMClicked)
         self.exportPdfButton.connect('clicked(bool)', self.onExportPdfClicked)
         # Conexiones Ninja para intentar auto-rellenar las fracciones en silencio
@@ -648,6 +768,159 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         # Empuja todo hacia arriba para que quede ordenado
         self.layout.addStretch(1)
+
+        # Guardamos el estado inicial de la interfaz para poder restaurarlo en un análisis nuevo
+        self._ui_defaults = self._captureUiDefaults()
+
+        # Si la escena se cierra (botón New Analysis o File > Close Scene) se reinicia la interfaz
+        self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndCloseEvent, self.onSceneEndClose)
+
+    def cleanup(self):
+        self.removeObservers()
+
+    # ====================================================================================================================
+    # NUEVO ANÁLISIS: LIMPIEZA DE ESCENA, MEMORIA E INTERFAZ
+    # ====================================================================================================================
+    def _captureUiDefaults(self):
+        """Guarda valores y estado (habilitado) de los controles tal como quedan al crear el módulo."""
+        defaults = {}
+        for attr, w in list(self.__dict__.items()):
+            try:
+                if isinstance(w, (qt.QSpinBox, qt.QDoubleSpinBox)):
+                    defaults[attr] = ('value', w.value, w.enabled)
+                elif isinstance(w, qt.QCheckBox):
+                    defaults[attr] = ('checked', w.checked, w.enabled)
+                elif isinstance(w, ctk.ctkSliderWidget):
+                    defaults[attr] = ('value', w.value, w.enabled)
+                elif isinstance(w, qt.QLineEdit):
+                    defaults[attr] = ('text', w.text, w.enabled)
+                elif isinstance(w, qt.QPushButton):
+                    defaults[attr] = ('button', None, w.enabled)
+            except Exception:
+                pass
+        return defaults
+
+    def _restoreUiDefaults(self):
+        for attr, (kind, value, enabled) in getattr(self, '_ui_defaults', {}).items():
+            w = getattr(self, attr, None)
+            if w is None:
+                continue
+            try:
+                if kind == 'value':
+                    w.value = value
+                elif kind == 'checked':
+                    w.checked = value
+                elif kind == 'text':
+                    w.text = value
+                w.enabled = enabled
+            except Exception as e:
+                logging.debug(f"Could not restore {attr}: {e}")
+
+    def resetAnalysisUI(self):
+        """Deja todos los paneles como recién abiertos (no toca la escena)."""
+        import vtk
+
+        # Estado interno de Python ligado a nodos de la escena anterior
+        old_chart = getattr(self, '_dvh_chart_node', None)
+        if old_chart is not None:
+            self.removeObserver(old_chart, vtk.vtkCommand.ModifiedEvent, self._onDvhChartModified)
+        self._dvh_chart_node = None
+        self._dvh_series_ids = []
+        self.eqd2_node = None
+        self._hidden_boost_a_node = None
+        self._hidden_boost_b_node = None
+        self.manual_transform_node = None
+        self.base_translation = [0.0, 0.0, 0.0]
+
+        # Selectores de nodos
+        self._setSelectorsMode("STRICT")
+        for attr, w in list(self.__dict__.items()):
+            if isinstance(w, slicer.qMRMLNodeComboBox):
+                try:
+                    w.setCurrentNode(None)
+                except Exception:
+                    pass
+        if hasattr(self, 'segments_table'):
+            try:
+                self.segments_table.setSegmentationNode(None)
+            except Exception:
+                pass
+
+        # Títulos, tablas y controles
+        self.rt1_groupBox.setTitle("RT1: Previous Treatment (Moving)")
+        self.rt2_groupBox.setTitle("RT2: Current Plan (Fixed)")
+        for table in (getattr(self, 'bio_table', None), getattr(self, 'metrics_table', None)):
+            if table is not None:
+                table.clearContents()
+                table.setRowCount(0)
+        self._restoreUiDefaults()
+        if hasattr(self, 'colorwashGroupBox'):
+            self.colorwashGroupBox.enabled = False
+
+        # Vistas: diseño estándar y cortes recentrados
+        try:
+            slicer.app.layoutManager().setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpView)
+            slicer.util.resetSliceViews()
+        except Exception:
+            pass
+
+    def onSceneEndClose(self, caller=None, event=None):
+        self.resetAnalysisUI()
+
+    def onNewAnalysisClicked(self):
+        if not slicer.util.confirmOkCancelDisplay(
+                "This will remove ALL data from the scene (CT, doses, structures, registrations, "
+                "EQD2 results and DVH) and free the memory.\n\n"
+                "Export any report or DICOM you need before continuing.\n\nStart a new analysis?",
+                windowTitle="New Analysis"):
+            return
+        import gc
+        slicer.util.showStatusMessage("Clearing scene and freeing memory...")
+        slicer.app.processEvents()
+        slicer.mrmlScene.Clear(0)  # Dispara EndCloseEvent -> resetAnalysisUI()
+        gc.collect()
+        slicer.app.processEvents()
+        slicer.util.showStatusMessage("Scene cleared. Load the new patient from the DICOM browser.")
+
+    def _offerRemoveOtherPatients(self, shNode, keep_patient_id, patients_dict):
+        """Con varios pacientes en la escena, ofrece borrar los demás (y sus resultados) de la memoria.
+        Devuelve True si se eliminaron."""
+        others = [pid for pid in patients_dict if pid != keep_patient_id]
+        if not others:
+            return False
+        other_names = ", ".join(patients_dict[pid] for pid in others)
+        if not slicer.util.confirmYesNoDisplay(
+                f"Data from other patients is loaded: {other_names}.\n\n"
+                "Remove them (and any previous analysis results) from the scene to avoid mixing data "
+                "and free memory?",
+                windowTitle="Other Patients Loaded"):
+            return False
+
+        import gc
+        slicer.util.showStatusMessage("Removing other patients from the scene...")
+        slicer.app.processEvents()
+
+        # Resultados de análisis previos (EQD2, dosis remuestreadas, transformadas, DVH)
+        # que no cuelgan del paciente seleccionado en la jerarquía DICOM
+        patient_level = slicer.vtkMRMLSubjectHierarchyConstants.GetDICOMLevelPatient()
+        derived_classes = ["vtkMRMLScalarVolumeNode", "vtkMRMLSegmentationNode", "vtkMRMLTransformNode",
+                           "vtkMRMLTableNode", "vtkMRMLPlotSeriesNode", "vtkMRMLPlotChartNode"]
+        for class_name in derived_classes:
+            for node in list(slicer.util.getNodesByClass(class_name)):
+                item_id = shNode.GetItemByDataNode(node)
+                owner = shNode.GetItemAncestorAtLevel(item_id, patient_level) if item_id else 0
+                if owner != keep_patient_id:
+                    slicer.mrmlScene.RemoveNode(node)
+
+        # Ramas DICOM completas de los otros pacientes
+        for pid in others:
+            if shNode.GetItemDataNode(pid) is None and shNode.GetItemName(pid):
+                shNode.RemoveItem(pid)
+
+        self.resetAnalysisUI()
+        gc.collect()
+        slicer.util.showStatusMessage("Other patients removed from the scene.")
+        return True
 
     # ====================================================================================================================
     # FUNCIONES CONECTADAS
@@ -705,6 +978,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 if pname == selected_name:
                     target_patient_id = pid
                     break
+            if self._offerRemoveOtherPatients(shNode, target_patient_id, patients_dict):
+                all_volumes = slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")
         else:
             target_patient_id = list(patients_dict.keys())[0]
 
@@ -812,34 +1087,42 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
             prev_date_raw = studies_dict[prev_study_id]
             curr_date_raw = studies_dict[curr_study_id]
+
+            if prev_date_raw > curr_date_raw:
+                if not slicer.util.confirmYesNoDisplay(
+                        f"RT1 (Previous) date {format_dicom_date(prev_date_raw)} is later than "
+                        f"RT2 (Current) date {format_dicom_date(curr_date_raw)}.\n\nContinue anyway?",
+                        windowTitle="Check Study Dates"):
+                    return
         else:
             prev_study_id, prev_date_raw = sorted_studies[0]
             curr_study_id, curr_date_raw = sorted_studies[-1]
 
-            # =======================================================
-            # PASO 4: Ordenar, Etiquetar y Asignar
-            # =======================================================
-            prev_date_str = format_dicom_date(prev_date_raw)
-            curr_date_str = format_dicom_date(curr_date_raw)
+        # =======================================================
+        # PASO 4: Ordenar, Etiquetar y Asignar
+        # (Fuera del if/else: aplica tanto a 2 estudios como a la selección de fechas con 3 o más)
+        # =======================================================
+        prev_date_str = format_dicom_date(prev_date_raw)
+        curr_date_str = format_dicom_date(curr_date_raw)
 
-            self.rt1_groupBox.setTitle(f"RT1: Previous Treatment (Moving)  [ {patient_name} | Date: {prev_date_str} ]")
-            self.rt2_groupBox.setTitle(f"RT2: Current Plan (Fixed)  [ {patient_name} | Date: {curr_date_str} ]")
+        self.rt1_groupBox.setTitle(f"RT1: Previous Treatment (Moving)  [ {patient_name} | Date: {prev_date_str} ]")
+        self.rt2_groupBox.setTitle(f"RT2: Current Plan (Fixed)  [ {patient_name} | Date: {curr_date_str} ]")
 
-            self._tagNodesInStudy(shNode, prev_study_id, "PREV")
-            self._tagNodesInStudy(shNode, curr_study_id, "CURR")
+        self._tagNodesInStudy(shNode, prev_study_id, "PREV")
+        self._tagNodesInStudy(shNode, curr_study_id, "CURR")
 
-            # Asignación de RT1 (Previo)
-            self._autoSelectLatestNode(self.moving_ct_selector)
-            self._autoSelectDoseNode(self.moving_dose_selector, "PREVIOUS (RT1)")  # <-- Motor de seguridad
-            self._autoSelectLatestNode(self.moving_rtstruct_selector)
+        # Asignación de RT1 (Previo)
+        self._autoSelectLatestNode(self.moving_ct_selector)
+        self._autoSelectDoseNode(self.moving_dose_selector, "PREVIOUS (RT1)")  # <-- Motor de seguridad
+        self._autoSelectLatestNode(self.moving_rtstruct_selector)
 
-            # Asignación de RT2 (Actual)
-            self._autoSelectLatestNode(self.fixed_ct_selector)
-            self._autoSelectDoseNode(self.fixed_dose_selector, "CURRENT (RT2)")  # <-- Motor de seguridad
-            self._autoSelectLatestNode(self.fixed_rtstruct_selector)
+        # Asignación de RT2 (Actual)
+        self._autoSelectLatestNode(self.fixed_ct_selector)
+        self._autoSelectDoseNode(self.fixed_dose_selector, "CURRENT (RT2)")  # <-- Motor de seguridad
+        self._autoSelectLatestNode(self.fixed_rtstruct_selector)
 
-            self.autoSelectLatestRTStruct()
-            slicer.util.showStatusMessage(f"Data isolated for patient: {patient_name}")
+        self.autoSelectLatestRTStruct()
+        slicer.util.showStatusMessage(f"Data isolated for patient: {patient_name}")
     #===============================================================================================================
     def _autoSelectDoseNode(self, selector, study_type):
         """
@@ -1011,6 +1294,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 if pname == selected_name:
                     target_patient_id = pid
                     break
+            if self._offerRemoveOtherPatients(shNode, target_patient_id, patients_dict):
+                all_volumes = slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")
         else:
             target_patient_id = list(patients_dict.keys())[0]
 
@@ -1353,6 +1638,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             # 5. ACTUALIZACIÓN VISUAL POST-CÁLCULO
             # ==========================================================
             self.eqd2_node = resultado
+            self.initColorwashControls()
 
             if hasattr(self, 'exportButton'):
                 self.exportButton.enabled = True
@@ -1371,6 +1657,86 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self.applyButton.setEnabled(True)
             slicer.util.showStatusMessage("Ready.")
             progress_dialog.close()
+
+    # ==========================================================
+    # CONTROL INTERACTIVO DEL COLORWASH (EQD2 SUMADO)
+    # ==========================================================
+    def _hasEqd2Node(self):
+        node = getattr(self, 'eqd2_node', None)
+        return node is not None and slicer.mrmlScene.IsNodePresent(node)
+
+    def initColorwashControls(self):
+        """Configura los sliders con el rango del EQD2 recién calculado y aplica el rango automático."""
+        if not self._hasEqd2Node():
+            return
+        import numpy as np
+        dosis_max = float(np.max(slicer.util.arrayFromVolume(self.eqd2_node)))
+        slider_max = max(1.0, np.ceil(dosis_max * 1.05))
+
+        self.cw_range_widget.blockSignals(True)
+        self.cw_range_widget.maximum = slider_max
+        self.cw_range_widget.blockSignals(False)
+
+        self.colorwashGroupBox.enabled = True
+        self.onColorwashPresetAuto()
+        self.onColorwashOpacityChanged(self.cw_opacity_slider.value)
+
+    def _setColorwashRange(self, minimo, maximo, hide_above=None):
+        maximo = min(maximo, self.cw_range_widget.maximum)
+        minimo = max(0.0, min(minimo, maximo - 0.1))
+        self.cw_range_widget.blockSignals(True)
+        self.cw_hide_above_checkbox.blockSignals(True)
+        self.cw_range_widget.setValues(minimo, maximo)
+        if hide_above is not None:
+            self.cw_hide_above_checkbox.checked = hide_above
+        self.cw_range_widget.blockSignals(False)
+        self.cw_hide_above_checkbox.blockSignals(False)
+        self.onColorwashChanged()
+
+    def onColorwashChanged(self, *args):
+        if not self._hasEqd2Node():
+            return
+        self.logic.aplicarColorwash(
+            self.eqd2_node,
+            self.cw_range_widget.minimumValue,
+            self.cw_range_widget.maximumValue,
+            hide_above=self.cw_hide_above_checkbox.checked)
+
+    def onColorwashOpacityChanged(self, value):
+        slicer.util.setSliceViewerLayers(foregroundOpacity=value)
+
+    def onColorwashPresetAuto(self, *args):
+        if not self._hasEqd2Node():
+            return
+        minimo, maximo = self.logic.calcularRangoColorwashAuto(self.eqd2_node)
+        self._setColorwashRange(minimo, maximo, hide_above=False)
+
+    def _getReferenceDose(self):
+        rx = self.cw_reference_spinbox.value
+        if rx <= 0:
+            slicer.util.warningDisplay(
+                "Enter the reference (prescription) dose in EQD2 Gy before using this preset.",
+                windowTitle="Dose Colorwash")
+            return None
+        return rx
+
+    def onColorwashPresetRx(self, *args):
+        if not self._hasEqd2Node():
+            return
+        rx = self._getReferenceDose()
+        if rx is None:
+            return
+        low = rx * self.cw_rx_low_pct.value / 100.0
+        high = rx * self.cw_rx_high_pct.value / 100.0
+        self._setColorwashRange(low, high, hide_above=False)
+
+    def onColorwashPresetBrachy(self, *args):
+        if not self._hasEqd2Node():
+            return
+        rx = self._getReferenceDose()
+        if rx is None:
+            return
+        self._setColorwashRange(rx * 0.20, rx * 2.0, hide_above=True)
 
     def updateVisualizationSelector(self, node=None):
         """Filtra el combobox del Panel 2 para mostrar solo las estructuras cargadas en el Panel 1"""
@@ -1865,7 +2231,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.exportPdfButton.enabled = True #habilitar exportacion de PDF
 
     def onGenerateDVH(self):
-        """Genera el DVH con Zoom Clínico Volumétrico y Tooltips Recuperados"""
+        """Genera el DVH con Zoom Clínico, ejes acotados (sin zoom al vacío) y leyenda fuera de la gráfica"""
         import numpy as np
         import vtk
 
@@ -1888,6 +2254,12 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # Volumen = (dx * dy * dz) en mm³. Dividimos entre 1000 para pasar a cc (cm³).
         voxel_volume_cc = (spacing[0] * spacing[1] * spacing[2]) / 1000.0
 
+        # Dejamos de observar la gráfica anterior antes de borrarla
+        old_chart = getattr(self, '_dvh_chart_node', None)
+        if old_chart is not None:
+            self.removeObserver(old_chart, vtk.vtkCommand.ModifiedEvent, self._onDvhChartModified)
+            self._dvh_chart_node = None
+
         # LIMPIEZA PROFUNDA (GARBAGE COLLECTOR)
         nodes_to_delete = slicer.util.getNodesByClass("vtkMRMLPlotChartNode") + \
                           slicer.util.getNodesByClass("vtkMRMLTableNode") + \
@@ -1895,6 +2267,12 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         for node in nodes_to_delete:
             if "DVH" in node.GetName():
                 slicer.mrmlScene.RemoveNode(node)
+        # Series de curvas creadas en el DVH anterior (llevan el nombre del órgano, no "DVH")
+        for node_id in getattr(self, '_dvh_series_ids', []):
+            node = slicer.mrmlScene.GetNodeByID(node_id)
+            if node is not None:
+                slicer.mrmlScene.RemoveNode(node)
+        self._dvh_series_ids = []
 
         # ==========================================================
         # 1. RECOLECCIÓN DE DATOS: Escanear todas las estructuras
@@ -1927,20 +2305,12 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     # Guardamos los voxeles en la "bolsa gigante" para el zoom inteligente
                     arrays_visibles.append(organ_dose_values)
 
-                    # Procesamos la curva hasta su propio 99.9% para evitar la singularidad infinita
-                    max_dose = np.max(organ_dose_values)
-                    p99_9 = np.percentile(organ_dose_values, 99.9)
-                    limite_visual_organo = p99_9 * 1.05
-                    if limite_visual_organo > max_dose: limite_visual_organo = max_dose
-
-                    bins = np.arange(0, max_dose + 0.2, 0.1)
-                    hist, _ = np.histogram(organ_dose_values, bins=bins)
-                    cum_voxels = np.cumsum(hist[::-1])[::-1]
-
-                    if is_absolute_volume:
-                        cum_vol_final = cum_voxels * voxel_volume_cc
-                    else:
-                        cum_vol_final = (cum_voxels / total_voxels) * 100.0
+                    # Guardamos los valores ordenados: la curva se construye después, cuando
+                    # conocemos el rango de dosis clínicamente relevante de todas las estructuras.
+                    sorted_values = np.sort(organ_dose_values)
+                    max_dose = float(sorted_values[-1])
+                    # D0.1%: excluye los pocos vóxeles singulares pegados a las fuentes de braquiterapia
+                    d_01pct = float(np.percentile(sorted_values, 99.9))
 
                     segment_name = segmentation.GetSegment(segment_id).GetName()
                     color = segmentation.GetSegment(segment_id).GetColor()
@@ -1948,10 +2318,10 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     curvas_a_dibujar.append({
                         'name': segment_name,
                         'color': color,
-                        'bins': bins,
-                        'vols': cum_vol_final,
-                        'limit': limite_visual_organo,
-                        'max': max_dose
+                        'sorted': sorted_values,
+                        'total': total_voxels,
+                        'max': max_dose,
+                        'd01': d_01pct
                     })
 
         if not arrays_visibles:
@@ -1962,11 +2332,46 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # ==========================================================
         # Unimos todos los voxeles de todos los órganos encendidos
         pool_global = np.concatenate(arrays_visibles)
+        dosis_max_global = float(np.max(pool_global))
 
         # Al tomar el percentil 95 de la masa total, ignoramos la pequeña zona de la semilla de braquiterapia
         # y nos anclamos exactamente en la dosis clínica relevante (OARs y PTV).
-        dosis_zoom_clinico = np.percentile(pool_global, 95)
-        dosis_zoom_clinico = dosis_zoom_clinico * 1.25  # Añadimos un 25% de espacio en blanco a la derecha para que respire
+        dosis_zoom_clinico = float(np.percentile(pool_global, 95)) * 1.25  # 25% de espacio a la derecha
+        dosis_zoom_clinico = max(1.0, min(dosis_zoom_clinico, dosis_max_global * 1.05))
+
+        # Límite máximo del eje de dosis: D0.1% de la estructura más caliente (+20%).
+        # En braquiterapia los vóxeles junto a la fuente pueden llegar a miles de Gy y aplastarían
+        # todas las curvas; por encima de este límite la curva se corta (sin caída artificial a 0).
+        dosis_limite_eje = max(c['d01'] for c in curvas_a_dibujar) * 1.2
+        dosis_limite_eje = min(dosis_limite_eje, dosis_max_global * 1.05)
+        dosis_limite_eje = max(dosis_limite_eje, dosis_zoom_clinico)
+
+        bin_width = max(0.1, dosis_limite_eje / 5000.0)
+        dose_bins = np.arange(0, dosis_limite_eje + bin_width, bin_width)
+        # Niveles de volumen (cada 0.5%) para añadir vértices en los tramos casi verticales:
+        # VTK solo muestra el tooltip si el cursor está cerca de un VÉRTICE de la curva,
+        # y en caídas bruscas los puntos de dosis cada 0.1 Gy quedan muy separados en el eje Y.
+        fracciones_volumen = np.arange(0.005, 1.0, 0.005)
+        for curva in curvas_a_dibujar:
+            n_total = curva['total']
+            idx_niveles = n_total - np.ceil(fracciones_volumen * n_total).astype(int)
+            idx_niveles = np.clip(idx_niveles, 0, n_total - 1)
+            dosis_niveles = curva['sorted'][idx_niveles]
+            dosis_niveles = dosis_niveles[dosis_niveles <= dosis_limite_eje]
+
+            # Puntos de dosis = rejilla regular + dosis de cada nivel de volumen (ordenados)
+            dosis_puntos = np.unique(np.concatenate([dose_bins, dosis_niveles]))
+
+            # Volumen que recibe >= d (DVH acumulado exacto con búsqueda binaria)
+            cum_voxels = n_total - np.searchsorted(curva['sorted'], dosis_puntos, side='left')
+            if is_absolute_volume:
+                curva['vols'] = cum_voxels * voxel_volume_cc
+            else:
+                curva['vols'] = (cum_voxels / curva['total']) * 100.0
+            # Recortamos los puntos después de que la curva llega a 0 (dejamos uno para cerrar)
+            n_validos = int(np.count_nonzero(cum_voxels)) + 1
+            curva['bins'] = dosis_puntos[:n_validos]
+            curva['vols'] = curva['vols'][:n_validos]
 
         # ==========================================================
         # 3. DIBUJAR LA GRÁFICA EN SLICER
@@ -1980,6 +2385,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         else:
             plotChartNode.SetYAxisTitle("Relative Volume (%)")
 
+        max_volumen_eje = 0.0
         for curva in curvas_a_dibujar:
             tableNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTableNode", f"DVH_Data_{curva['name']}")
             dose_col = vtk.vtkDoubleArray()
@@ -1987,21 +2393,18 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             vol_col = vtk.vtkDoubleArray()
             vol_col.SetName("Volume")
 
-            # Llenamos la tabla hasta el límite del órgano
-            for d, v in zip(curva['bins'][:-1], curva['vols']):
-                if d <= curva['limit']:
-                    dose_col.InsertNextValue(d)
-                    vol_col.InsertNextValue(v)
-
-            # Forzar caída a cero para que la curva se vea completa
-            if curva['limit'] < curva['max']:
-                dose_col.InsertNextValue(curva['limit'] + 0.1)
-                vol_col.InsertNextValue(0.0)
+            # Llenamos la tabla con la curva completa
+            for d, v in zip(curva['bins'], curva['vols']):
+                dose_col.InsertNextValue(d)
+                vol_col.InsertNextValue(v)
+            if len(curva['vols']) > 0:
+                max_volumen_eje = max(max_volumen_eje, float(curva['vols'][0]))
 
             tableNode.AddColumn(dose_col)
             tableNode.AddColumn(vol_col)
 
             seriesNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLPlotSeriesNode", curva['name'])
+            self._dvh_series_ids.append(seriesNode.GetID())
             seriesNode.SetAndObserveTableNodeID(tableNode.GetID())
             seriesNode.SetXColumnName("Dose")
             seriesNode.SetYColumnName("Volume")
@@ -2010,25 +2413,201 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             seriesNode.SetPlotType(slicer.vtkMRMLPlotSeriesNode.PlotTypeScatter)
             seriesNode.SetMarkerStyle(slicer.vtkMRMLPlotSeriesNode.MarkerStyleNone)
             seriesNode.SetColor(curva['color'][0], curva['color'][1], curva['color'][2])
+            seriesNode.SetLineWidth(2)
 
             plotChartNode.AddAndObservePlotSeriesNodeID(seriesNode.GetID())
 
+        # Tamaño de letra de la leyenda según cuántas estructuras haya
+        n_curvas = len(curvas_a_dibujar)
+        plotChartNode.SetLegendFontSize(14 if n_curvas <= 10 else (12 if n_curvas <= 18 else 10))
+
         # ==========================================================
-        # 4. APLICAR EL ZOOM CLÍNICO
+        # 4. LÍMITES DE NAVEGACIÓN Y ZOOM CLÍNICO
         # ==========================================================
+        # Ningún zoom ni desplazamiento puede salir de [0, dosis máxima] x [0, volumen máximo]
+        if is_absolute_volume:
+            y_limite = max(0.1, max_volumen_eje * 1.05)
+        else:
+            y_limite = 105.0
+        self._dvh_x_limit = dosis_limite_eje
+        self._dvh_y_limit = y_limite
+        self._dvh_clinical_x = dosis_zoom_clinico
+
         plotChartNode.SetXAxisRangeAuto(False)
         plotChartNode.SetXAxisRange(0, dosis_zoom_clinico)
-
-        if not is_absolute_volume:
-            plotChartNode.SetYAxisRangeAuto(False)
-            plotChartNode.SetYAxisRange(0, 105)
+        plotChartNode.SetYAxisRangeAuto(False)
+        plotChartNode.SetYAxisRange(0, y_limite)
 
         layoutManager.setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpPlotView)
         plotWidget = layoutManager.plotWidget(0)
         plotViewNode = plotWidget.mrmlPlotViewNode()
         plotViewNode.SetPlotChartNodeID(plotChartNode.GetID())
 
-        slicer.util.showStatusMessage("DVH Successfully generated with Intelligent Volumetric Zoom!")
+        self._dvh_chart_node = plotChartNode
+        self.addObserver(plotChartNode, vtk.vtkCommand.ModifiedEvent, self._onDvhChartModified)
+
+        self.applyDvhLegendStyle()
+        self._installDvhWheelZoom()
+
+        if dosis_max_global > dosis_limite_eje:
+            slicer.util.showStatusMessage(
+                f"DVH generated. Dose axis limited to {dosis_limite_eje:.1f} Gy "
+                f"(absolute Dmax {dosis_max_global:.1f} Gy, near-source voxels excluded).")
+        else:
+            slicer.util.showStatusMessage("DVH Successfully generated with Intelligent Volumetric Zoom!")
+
+    # ==========================================================
+    # DVH: LEYENDA, ZOOM Y LÍMITES DE NAVEGACIÓN
+    # ==========================================================
+    def _getDvhPlotView(self):
+        layoutManager = slicer.app.layoutManager()
+        if layoutManager.plotViewCount < 1:
+            return None
+        return layoutManager.plotWidget(0).plotView()
+
+    def applyDvhLegendStyle(self, *args):
+        """Coloca la leyenda fuera de la gráfica (a la derecha), dentro, u oculta."""
+        import vtk
+        chart_node = getattr(self, '_dvh_chart_node', None)
+        if chart_node is None or not slicer.mrmlScene.IsNodePresent(chart_node):
+            return
+        mode = self.dvh_legend_combo.currentIndex
+        chart_node.SetLegendVisibility(mode != 2)
+
+        plot_view = self._getDvhPlotView()
+        if plot_view is None:
+            return
+        try:
+            legend = plot_view.chart().GetLegend()
+            # Fuera de la gráfica: el área de las curvas se encoge para dejarle espacio a la leyenda
+            legend.SetInline(mode != 0)
+            legend.SetHorizontalAlignment(vtk.vtkChartLegend.RIGHT)
+            legend.SetVerticalAlignment(vtk.vtkChartLegend.TOP)
+            plot_view.scene().SetDirty(True)
+            plot_view.update()
+        except Exception as e:
+            logging.warning(f"Could not set DVH legend position: {e}")
+
+    def _onDvhChartModified(self, caller=None, event=None):
+        # Se difiere para no modificar el nodo dentro de su propio evento de interacción
+        if getattr(self, '_dvh_clamp_pending', False):
+            return
+        self._dvh_clamp_pending = True
+        qt.QTimer.singleShot(0, self._clampDvhAxes)
+
+    @staticmethod
+    def _clampRange(r0, r1, limit):
+        """Mantiene el rango dentro de [0, limit] conservando el nivel de zoom."""
+        width = r1 - r0
+        if width <= 0:
+            return 0.0, limit
+        if width >= limit:
+            return 0.0, limit
+        if r0 < 0:
+            r0, r1 = 0.0, width
+        if r1 > limit:
+            r0, r1 = limit - width, limit
+        return r0, r1
+
+    def _clampDvhAxes(self):
+        self._dvh_clamp_pending = False
+        chart_node = getattr(self, '_dvh_chart_node', None)
+        if chart_node is None or not slicer.mrmlScene.IsNodePresent(chart_node):
+            return
+        x0, x1 = chart_node.GetXAxisRange()
+        y0, y1 = chart_node.GetYAxisRange()
+        nx0, nx1 = self._clampRange(x0, x1, self._dvh_x_limit)
+        ny0, ny1 = self._clampRange(y0, y1, self._dvh_y_limit)
+        tol = 1e-6
+        if (abs(nx0 - x0) > tol or abs(nx1 - x1) > tol or abs(ny0 - y0) > tol or abs(ny1 - y1) > tol
+                or chart_node.GetXAxisRangeAuto() or chart_node.GetYAxisRangeAuto()):
+            wasModified = chart_node.StartModify()
+            chart_node.SetXAxisRangeAuto(False)
+            chart_node.SetYAxisRangeAuto(False)
+            chart_node.SetXAxisRange(nx0, nx1)
+            chart_node.SetYAxisRange(ny0, ny1)
+            chart_node.EndModify(wasModified)
+
+    def _installDvhWheelZoom(self):
+        """Sustituye el zoom de rueda nativo (que pelea con los límites) por uno propio."""
+        plot_view = self._getDvhPlotView()
+        if plot_view is None:
+            return
+        if getattr(self, '_dvh_wheel_view', None) is plot_view:
+            return
+        try:
+            if getattr(self, '_dvh_wheel_filter', None) is None:
+                self._dvh_wheel_filter = _DvhWheelZoomFilter(self)
+            plot_view.installEventFilter(self._dvh_wheel_filter)
+            self._dvh_wheel_view = plot_view
+        except Exception as e:
+            logging.warning(f"Could not install DVH wheel zoom: {e}")
+
+    def _onDvhWheel(self, event):
+        """Zoom de rueda centrado en el cursor, acotado a [0, límite] en ambos ejes.
+        Devuelve True si el evento fue atendido (se bloquea el zoom nativo de VTK)."""
+        chart_node = getattr(self, '_dvh_chart_node', None)
+        plot_view = getattr(self, '_dvh_wheel_view', None)
+        if chart_node is None or plot_view is None or not slicer.mrmlScene.IsNodePresent(chart_node):
+            return False
+
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return True
+        factor = 0.85 ** (delta / 120.0)  # rueda hacia adelante = acercar
+
+        # Posición del cursor como fracción del área de las curvas (0 = izquierda/abajo, 1 = derecha/arriba)
+        fx, fy = 0.5, 0.5
+        try:
+            pos = event.pos() if hasattr(event, 'pos') else event.position().toPoint()
+            dpr = plot_view.devicePixelRatioF() if hasattr(plot_view, 'devicePixelRatioF') else 1.0
+            chart = plot_view.chart()
+            p1 = chart.GetPoint1()
+            p2 = chart.GetPoint2()
+            px = pos.x() * dpr
+            py = (plot_view.height - pos.y()) * dpr
+            if p2[0] > p1[0] and p2[1] > p1[1]:
+                fx = min(1.0, max(0.0, (px - p1[0]) / float(p2[0] - p1[0])))
+                fy = min(1.0, max(0.0, (py - p1[1]) / float(p2[1] - p1[1])))
+        except Exception:
+            pass
+
+        def zoom(r0, r1, frac, limit, min_width):
+            width = r1 - r0
+            anchor = r0 + frac * width
+            new_width = min(limit, max(min_width, width * factor))
+            return self._clampRange(anchor - frac * new_width, anchor - frac * new_width + new_width, limit)
+
+        x0, x1 = chart_node.GetXAxisRange()
+        y0, y1 = chart_node.GetYAxisRange()
+        nx0, nx1 = zoom(x0, x1, fx, self._dvh_x_limit, 0.5)
+        ny0, ny1 = zoom(y0, y1, fy, self._dvh_y_limit, self._dvh_y_limit * 0.01)
+
+        wasModified = chart_node.StartModify()
+        chart_node.SetXAxisRangeAuto(False)
+        chart_node.SetYAxisRangeAuto(False)
+        chart_node.SetXAxisRange(nx0, nx1)
+        chart_node.SetYAxisRange(ny0, ny1)
+        chart_node.EndModify(wasModified)
+        return True
+
+    def _setDvhXRange(self, x_max):
+        chart_node = getattr(self, '_dvh_chart_node', None)
+        if chart_node is None or not slicer.mrmlScene.IsNodePresent(chart_node):
+            slicer.util.warningDisplay("Generate the DVH first (Show DVH).")
+            return
+        wasModified = chart_node.StartModify()
+        chart_node.SetXAxisRangeAuto(False)
+        chart_node.SetYAxisRangeAuto(False)
+        chart_node.SetXAxisRange(0, x_max)
+        chart_node.SetYAxisRange(0, self._dvh_y_limit)
+        chart_node.EndModify(wasModified)
+
+    def onDvhClinicalZoom(self, *args):
+        self._setDvhXRange(getattr(self, '_dvh_clinical_x', 1.0))
+
+    def onDvhFullRange(self, *args):
+        self._setDvhXRange(getattr(self, '_dvh_x_limit', 1.0))
 
     def resetResultsDisplay(self):
         """Limpia de forma segura los datos anteriores de las métricas y el DVH."""
@@ -3133,49 +3712,8 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
         # ==========================================================
         # --- PASO E: AUTOMATIZACIÓN VISUAL (RECORTE CLÍNICO) ---
         # ==========================================================
-        voxeles_con_dosis = eqd2_total[eqd2_total > 1.0]
-        dosis_absoluta_max = np.max(eqd2_total)
-
-        if len(voxeles_con_dosis) > 0:
-            p99_5 = np.percentile(voxeles_con_dosis, 99.5)
-            dosis_maxima_visual = p99_5 * 1.1
-            dosis_maxima_visual = min(dosis_maxima_visual, dosis_absoluta_max)
-        else:
-            dosis_maxima_visual = dosis_absoluta_max
-
-        umbral_minimo = 2.0
-
-        display_node = eqd2_node.GetDisplayNode()
-        if display_node is None:
-            eqd2_node.CreateDefaultDisplayNodes()
-            display_node = eqd2_node.GetDisplayNode()
-
-        color_name = "Eclipse_Dose_Wash"
-        color_node = slicer.mrmlScene.GetFirstNodeByName(color_name)
-
-        if not color_node:
-            color_node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLColorTableNode", color_name)
-            color_node.SetTypeToUser()
-            color_node.SetNumberOfColors(256)
-
-            ctf = vtk.vtkColorTransferFunction()
-            ctf.AddRGBPoint(0.00, 0.0, 0.0, 0.6)
-            ctf.AddRGBPoint(0.25, 0.0, 0.8, 1.0)
-            ctf.AddRGBPoint(0.50, 0.0, 1.0, 0.0)
-            ctf.AddRGBPoint(0.75, 1.0, 1.0, 0.0)
-            ctf.AddRGBPoint(0.90, 1.0, 0.5, 0.0)
-            ctf.AddRGBPoint(1.00, 1.0, 0.0, 0.0)
-
-            for i in range(256):
-                r, g, b = ctf.GetColor(i / 255.0)
-                color_node.SetColor(i, str(i), r, g, b, 1.0)
-
-        display_node.SetAndObserveColorNodeID(color_node.GetID())
-        display_node.SetAutoWindowLevel(False)
-        display_node.SetWindowLevelMinMax(umbral_minimo, dosis_maxima_visual)
-        display_node.SetApplyThreshold(1)
-        display_node.SetLowerThreshold(umbral_minimo)
-        display_node.SetUpperThreshold(dosis_absoluta_max)
+        umbral_minimo, dosis_maxima_visual = self.calcularRangoColorwashAuto(eqd2_node)
+        self.aplicarColorwash(eqd2_node, umbral_minimo, dosis_maxima_visual, hide_above=False)
 
         # ==========================================================
         # CORRECCIÓN DE CAPAS: Restaurar el CT original al fondo
@@ -3195,6 +3733,85 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
 
         slicer.util.showStatusMessage("EQD2 Voxel-Based calculation completed successfully!")
         return eqd2_node
+
+    # ==========================================================
+    # COLORWASH DE DOSIS (ESTILO ECLIPSE)
+    # ==========================================================
+    def calcularRangoColorwashAuto(self, dose_node):
+        """Rango automático: 2 Gy hasta el percentil 99.5 x 1.1 (sin superar la dosis máxima)."""
+        import numpy as np
+        dosis = slicer.util.arrayFromVolume(dose_node)
+        dosis_absoluta_max = float(np.max(dosis))
+        voxeles_con_dosis = dosis[dosis > 1.0]
+        if len(voxeles_con_dosis) > 0:
+            dosis_maxima_visual = min(float(np.percentile(voxeles_con_dosis, 99.5)) * 1.1, dosis_absoluta_max)
+        else:
+            dosis_maxima_visual = dosis_absoluta_max
+        umbral_minimo = min(2.0, dosis_maxima_visual * 0.5)
+        return umbral_minimo, dosis_maxima_visual
+
+    def _getEclipseColorNode(self):
+        color_name = "Eclipse_Dose_Wash"
+        color_node = slicer.mrmlScene.GetFirstNodeByName(color_name)
+        if not color_node:
+            color_node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLColorTableNode", color_name)
+            color_node.SetTypeToUser()
+            color_node.SetNumberOfColors(256)
+
+            ctf = vtk.vtkColorTransferFunction()
+            ctf.AddRGBPoint(0.00, 0.0, 0.0, 0.6)
+            ctf.AddRGBPoint(0.25, 0.0, 0.8, 1.0)
+            ctf.AddRGBPoint(0.50, 0.0, 1.0, 0.0)
+            ctf.AddRGBPoint(0.75, 1.0, 1.0, 0.0)
+            ctf.AddRGBPoint(0.90, 1.0, 0.5, 0.0)
+            ctf.AddRGBPoint(1.00, 1.0, 0.0, 0.0)
+
+            for i in range(256):
+                r, g, b = ctf.GetColor(i / 255.0)
+                color_node.SetColor(i, str(i), r, g, b, 1.0)
+        return color_node
+
+    def aplicarColorwash(self, dose_node, dosis_min, dosis_max, hide_above=False):
+        """Mapea [dosis_min, dosis_max] a la escala de colores completa.
+        Por debajo de dosis_min no se pinta. Por encima de dosis_max se pinta en rojo
+        (saturado) o se oculta si hide_above=True (útil en braquiterapia)."""
+        import numpy as np
+        if dose_node is None:
+            return
+        display_node = dose_node.GetDisplayNode()
+        if display_node is None:
+            dose_node.CreateDefaultDisplayNodes()
+            display_node = dose_node.GetDisplayNode()
+
+        dosis_min = float(dosis_min)
+        dosis_max = float(max(dosis_max, dosis_min + 0.01))
+        dosis_absoluta_max = float(np.max(slicer.util.arrayFromVolume(dose_node)))
+
+        display_node.SetAndObserveColorNodeID(self._getEclipseColorNode().GetID())
+        display_node.SetAutoWindowLevel(False)
+        display_node.SetWindowLevelMinMax(dosis_min, dosis_max)
+        display_node.SetAutoThreshold(False)
+        display_node.SetApplyThreshold(1)
+        display_node.SetLowerThreshold(dosis_min)
+        display_node.SetUpperThreshold(dosis_max if hide_above else max(dosis_absoluta_max, dosis_max))
+
+
+class _DvhWheelZoomFilter(qt.QObject):
+    """Intercepta la rueda del ratón en la vista del DVH para usar un zoom acotado."""
+
+    def __init__(self, widget):
+        qt.QObject.__init__(self)
+        self._widget = widget
+
+    def eventFilter(self, obj, event):
+        if event.type() == qt.QEvent.Wheel:
+            try:
+                return bool(self._widget._onDvhWheel(event))
+            except Exception as e:
+                logging.warning(f"DVH wheel zoom error: {e}")
+                return False
+        return False
+
 
 # ==========================================================
 # 4. PRUEBAS AUTOMATIZADAS
