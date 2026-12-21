@@ -1,10 +1,22 @@
-# RadReirradiation 🧬
+# RadReirradiation 
 
 ### Radiotherapy Re-irradiation Analysis and Biological Dose Summation in 3D Slicer
 
 **RadReirradiation** utilizes the **Linear-Quadratic (LQ)** model to perform voxel-by-voxel calculations of Biologically Effective Dose (BED) and EQD2 (Equivalent Dose in 2 Gy fractions), enabling precise evaluation of the accumulated dose in critical structures and tumor volumes (DVH).
 
 <img width="1919" height="701" alt="image" src="https://github.com/user-attachments/assets/8ca2476f-8099-419e-a42c-a3b2d6cb43af" />
+
+## 🆕 What's New in Version 3.1 (Visualization & Workflow Update)
+
+Version 3.1 focuses on dose visualization, DVH usability (especially for brachytherapy) and a cleaner patient-loading workflow.
+
+- **Interactive EQD2 Dose Colorwash (Eclipse-style):** New *Dose Colorwash (Summed EQD2)* controls right below the *Calculate Cumulative EQD2 Dose* button: a min/max dose range slider (Gy), opacity slider and an option to hide dose above the maximum instead of saturating it in red. Quick presets: **Auto**, **% of Rx** (editable, default 10–110% of the reference dose) and **Brachy** (20–200% of Rx, hot spots hidden). Restores contrast both in external beam plans (no more "all red") and in brachytherapy (hot spots no longer wash out the scale).
+- **Brachytherapy-ready DVH:** The dose axis is limited to the D0.1% of the hottest structure (+20%), so near-source voxels with thousands of Gy no longer flatten the curves. Curves are no longer truncated artificially and are built with 0.1 Gy resolution.
+- **Bounded DVH navigation:** Zoom and pan stay within [0, dose limit] × [0, volume limit]; the plot never drifts into empty negative space. Mouse-wheel zoom is centered on the cursor and reverses exactly. New **Clinical Zoom** and **Full Dose Range** buttons.
+- **DVH legend outside the plot:** The legend is placed on the right side, outside the curves, with font size adapted to the number of structures (options: right side, inside, hidden).
+- **Reliable DVH tooltips:** Dose/volume values now appear when hovering any part of a curve, including steep fall-offs.
+- **Smart DICOM Loader fix:** With 3 or more studies, choosing the RT1/RT2 dates in the *Multiple Studies Detected* dialog now loads the data correctly (it previously did nothing). A warning is shown if the RT1 date is later than RT2.
+- **New Analysis (Clear All Data):** New button in Panel 1 that clears the whole scene, frees memory and resets every panel before loading a new patient. Panels also reset on *File > Close Scene*. If several patients are loaded, Auto-match and Manual-match offer to remove the other patients and previous results.
 
 ## 🚀 What's New in Version 3.0 (Major Clinical Update)
 
@@ -22,7 +34,8 @@ Version 3.0 represents a massive structural and clinical refactoring, upgrading 
 - **Hybrid Image Registration:** Choose between fully automatic Rigid, Affine, and Deformable (B-Spline) registration workflows (powered by BRAINSFit) or highly precise Manual Alignment with 6 Degrees of Freedom (Translational & Rotational).
 - **Auto-Resampling Dose Engine:** Automatically resamples the moving dose grids (both Base and Boost plans) to perfectly match the reference geometry, preventing matrix dimension errors.
 - **Absolute & Relative DVH:** Toggle between Relative Volume (%) and Absolute Volume (cc) directly on the generated Dose-Volume Histogram.
-- **"Eclipse-Style" Dose Wash:** Custom dynamic color map transition (Dark Blue to Red) with a 2 Gy threshold and 40% opacity that correctly overlays on the native CT background.
+- **"Eclipse-Style" Dose Wash:** Custom color map (Dark Blue to Red) over the native CT, with interactive range, opacity and presets (Auto, % of Rx, Brachy).
+- **Brachytherapy-Ready DVH:** Bounded zoom, legend outside the plot, clinical zoom and hover tooltips, robust to near-source hot spots.
 - **Automated TPS DICOM Export (Eclipse Ready):** Export your accumulated EQD2 dose directly back to commercial TPS environments. The algorithm traces the original DICOM metadata, generates a "shadow" RTPLAN, and bundles the original RTSTRUCT to ensure 100% compatibility upon import.
 
 ## 📚 Scientific Foundation and References
@@ -97,7 +110,7 @@ covering the full reirradiation analysis workflow:
 > α/β = 10 Gy (tumor) without repeating the image 
 > registration — just change the parameter and click Calculate.
 
-## Step-by-step tutorial (v3.0)🛠️
+## Step-by-step tutorial (v3.1)🛠️
 
 
 **1. Data Preparation: From TPS to 3D Slicer**
@@ -151,8 +164,11 @@ Launching the Module:
 
 **2. Panel 1: Load Reirradiation Data**
 
-Launch the **RadReirradiation** module. Use the **Load Data: Auto-match (by date)** button to automatically scan the DICOM database, identify the loaded patient, and assign the correct CTs, Doses, and RTSTRUCTs based on chronological order. 
-- If multiple treatment dates are detected, a dialog will prompt you to select the dates to compare. 
+Launch the **RadReirradiation** module. If data from a previous analysis is still loaded, click **New Analysis (Clear All Data)** first: it clears the scene, frees memory and resets every panel. Then load the new patient from the DICOM browser.
+
+Use the **Load Data: Auto-match (by date)** button to automatically scan the DICOM database, identify the loaded patient, and assign the correct CTs, Doses, and RTSTRUCTs based on chronological order. 
+- If multiple treatment dates are detected, a dialog will prompt you to select the dates to compare (RT1 = previous, RT2 = current). A warning appears if the RT1 date is later than RT2.
+- If more than one patient is loaded, after choosing the patient you will be offered to remove the others (and previous results) from the scene.
 - If your TPS exported the data on the exact same date, use the **Manual-match** button to bypass the strict date filter.
 - **Sequential Boosts:** If either plan includes a boost, check the *Add Sequential Boost* box. A fail-safe mechanism ensures you manually assign the Base Dose and Boost Dose to prevent clinical swapping errors.
   
@@ -236,12 +252,18 @@ For every visible structure, you must configure:
 
 Check the number of delivered/planned fractions for both the Base and Boost plans in Panel 1. Click **Calculate Cumulative EQD2 Dose**. The voxel-by-voxel LQ engine will compute the final biological dose and render an Eclipse-style color wash directly on the fixed CT.
 
+**Adjusting the Dose Colorwash:** Right below the calculate button, the *Dose Colorwash (Summed EQD2)* group lets you tune the display in real time:
+- **Dose range (Gy):** Lower handle = dose below this value is not colored. Upper handle = dose shown in the hottest color (red).
+- **Opacity:** Transparency of the colorwash over the CT.
+- **Hide dose above max:** Hides instead of saturating the dose above the upper limit (useful for brachytherapy hot spots).
+- **Presets:** *Auto* (2 Gy to 99.5th percentile × 1.1), *% of Rx* (enter the reference dose in EQD2; default 10–110%, editable) and *Brachy* (20–200% of Rx, hot spots above 200% hidden).
+
 <img width="1924" height="884" alt="eqd2 v2" src="https://github.com/user-attachments/assets/ec4e8240-452c-405d-9afa-99191412338f" />
 
 **5. Panel 4: EQD2 Metrics, DVH, Export Dicom and PDF Report**
 
 - **Metrics Table:** Adjust the *DMax Volume Constraint* (e.g., 0.03 cc) and click **Calculate Metrics EQD2** to extract precise DMax and DMean values for all configured structures.
-- **DVH:** Click **Show DVH** to plot interactive Dose-Volume Histograms (toggle between relative % and absolute cc).
+- **DVH:** Click **Show DVH** to plot interactive Dose-Volume Histograms (toggle between relative % and absolute cc). Use **Clinical Zoom** / **Full Dose Range** and the *DVH Legend* option to adjust the view.
 - **Export:** 
   - **Export EQD2 to DICOM:** Packages the accumulated dose into a standard RTDOSE file (with a shadow RTPLAN) for direct TPS import.
   - **Export Clinical Report (PDF):** Generates a print-ready document containing patient metadata, elapsed time, biological configuration, and metric results for legal traceability.
@@ -256,6 +278,13 @@ Adjustable DMax Volume Constraint: Before calculating the metrics, you can speci
 **Dose-Volume Histogram (DVH) Generation:**
 To visually analyze the dose distribution, click the Generate DVH button. The module will plot interactive DVH curves for the accumulated EQD2 dose.
 Absolute vs. Relative Volume Toggle: You can easily switch the DVH Y-axis between Relative Volume (%) and Absolute Volume (cc). The algorithm extracts precise voxel spacing dimensions directly from the DICOM metadata, ensuring highly accurate volumetric rendering for your clinical constraints.
+
+**DVH navigation (v3.1):**
+- **Mouse wheel:** Zooms in/out centered on the cursor; reversing the wheel returns exactly to the previous view. Zoom and pan never leave the data range.
+- **Clinical Zoom:** Dose axis up to the clinically relevant dose (95th percentile of all visible structures × 1.25), ignoring small hot spots.
+- **Full Dose Range:** Dose axis up to the D0.1% of the hottest structure (+20%). In brachytherapy, near-source voxels (which can reach thousands of Gy EQD2) are excluded so the curves remain readable; the absolute Dmax is reported in the status bar.
+- **Legend:** Shown on the right side, outside the curves (can be moved inside or hidden).
+- **Tooltips:** Hover over any curve to read the exact dose and volume at that point.
 
 <img width="1918" height="870" alt="dvh" src="https://github.com/user-attachments/assets/c92a811f-0cf7-4aec-b693-5509284a925e" />
 
