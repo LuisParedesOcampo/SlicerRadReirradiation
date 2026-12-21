@@ -698,6 +698,23 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.plot_dvh_button.setStyleSheet("background-color: #e67e22; color: white; font-weight: bold; padding: 5px;")
         metricsFormLayout.addRow(self.plot_dvh_button)
 
+        # --- OPCIONES DE VISUALIZACIÓN DEL DVH ---
+        self.dvh_legend_combo = qt.QComboBox()
+        self.dvh_legend_combo.addItems(["Right side (outside plot)", "Inside plot (top right)", "Hidden"])
+        self.dvh_legend_combo.setStyleSheet("background-color: white; color: black;")
+        self.dvh_legend_combo.setToolTip("Where to draw the DVH legend. 'Right side' never covers the curves.")
+        metricsFormLayout.addRow("DVH Legend: ", self.dvh_legend_combo)
+
+        self.dvh_clinical_zoom_button = qt.QPushButton("Clinical Zoom")
+        self.dvh_clinical_zoom_button.setToolTip(
+            "Dose axis up to the clinically relevant dose (ignores small brachytherapy hot spots).")
+        self.dvh_full_range_button = qt.QPushButton("Full Dose Range")
+        self.dvh_full_range_button.setToolTip("Dose axis from 0 to the maximum dose of the visible structures.")
+        dvhZoomLayout = qt.QHBoxLayout()
+        dvhZoomLayout.addWidget(self.dvh_clinical_zoom_button)
+        dvhZoomLayout.addWidget(self.dvh_full_range_button)
+        metricsFormLayout.addRow("DVH View: ", dvhZoomLayout)
+
         # --- Botón de Exportación DICOM ---
         self.exportButton = qt.QPushButton("Export EQD2 to DICOM ")
         self.exportButton.toolTip = "Exports the calculated EQD2 dose with the original patient's DICOM tags."
@@ -721,6 +738,9 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # =======================================================
         self.calc_metrics_button.connect('clicked(bool)', self.onCalculateMetrics)
         self.plot_dvh_button.connect('clicked(bool)', self.onGenerateDVH)
+        self.dvh_legend_combo.connect('currentIndexChanged(int)', self.applyDvhLegendStyle)
+        self.dvh_clinical_zoom_button.connect('clicked(bool)', self.onDvhClinicalZoom)
+        self.dvh_full_range_button.connect('clicked(bool)', self.onDvhFullRange)
         self.exportButton.connect('clicked(bool)', self.onExportDICOMClicked)
         self.exportPdfButton.connect('clicked(bool)', self.onExportPdfClicked)
         # Conexiones Ninja para intentar auto-rellenar las fracciones en silencio
@@ -2034,7 +2054,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.exportPdfButton.enabled = True #habilitar exportacion de PDF
 
     def onGenerateDVH(self):
-        """Genera el DVH con Zoom Clínico Volumétrico y Tooltips Recuperados"""
+        """Genera el DVH con Zoom Clínico, ejes acotados (sin zoom al vacío) y leyenda fuera de la gráfica"""
         import numpy as np
         import vtk
 
@@ -2057,6 +2077,12 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # Volumen = (dx * dy * dz) en mm³. Dividimos entre 1000 para pasar a cc (cm³).
         voxel_volume_cc = (spacing[0] * spacing[1] * spacing[2]) / 1000.0
 
+        # Dejamos de observar la gráfica anterior antes de borrarla
+        old_chart = getattr(self, '_dvh_chart_node', None)
+        if old_chart is not None:
+            self.removeObserver(old_chart, vtk.vtkCommand.ModifiedEvent, self._onDvhChartModified)
+            self._dvh_chart_node = None
+
         # LIMPIEZA PROFUNDA (GARBAGE COLLECTOR)
         nodes_to_delete = slicer.util.getNodesByClass("vtkMRMLPlotChartNode") + \
                           slicer.util.getNodesByClass("vtkMRMLTableNode") + \
@@ -2064,6 +2090,12 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         for node in nodes_to_delete:
             if "DVH" in node.GetName():
                 slicer.mrmlScene.RemoveNode(node)
+        # Series de curvas creadas en el DVH anterior (llevan el nombre del órgano, no "DVH")
+        for node_id in getattr(self, '_dvh_series_ids', []):
+            node = slicer.mrmlScene.GetNodeByID(node_id)
+            if node is not None:
+                slicer.mrmlScene.RemoveNode(node)
+        self._dvh_series_ids = []
 
         # ==========================================================
         # 1. RECOLECCIÓN DE DATOS: Escanear todas las estructuras
@@ -2096,13 +2128,11 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     # Guardamos los voxeles en la "bolsa gigante" para el zoom inteligente
                     arrays_visibles.append(organ_dose_values)
 
-                    # Procesamos la curva hasta su propio 99.9% para evitar la singularidad infinita
-                    max_dose = np.max(organ_dose_values)
-                    p99_9 = np.percentile(organ_dose_values, 99.9)
-                    limite_visual_organo = p99_9 * 1.05
-                    if limite_visual_organo > max_dose: limite_visual_organo = max_dose
-
-                    bins = np.arange(0, max_dose + 0.2, 0.1)
+                    # La curva se calcula COMPLETA hasta la dosis máxima real del órgano
+                    # (sin recortes artificiales): el zoom clínico se hace con el eje X.
+                    max_dose = float(np.max(organ_dose_values))
+                    bin_width = max(0.1, max_dose / 5000.0)  # Limita puntos en braquiterapia (dosis muy altas)
+                    bins = np.arange(0, max_dose + 2 * bin_width, bin_width)
                     hist, _ = np.histogram(organ_dose_values, bins=bins)
                     cum_voxels = np.cumsum(hist[::-1])[::-1]
 
@@ -2119,7 +2149,6 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                         'color': color,
                         'bins': bins,
                         'vols': cum_vol_final,
-                        'limit': limite_visual_organo,
                         'max': max_dose
                     })
 
@@ -2131,11 +2160,12 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # ==========================================================
         # Unimos todos los voxeles de todos los órganos encendidos
         pool_global = np.concatenate(arrays_visibles)
+        dosis_max_global = float(np.max(pool_global))
 
         # Al tomar el percentil 95 de la masa total, ignoramos la pequeña zona de la semilla de braquiterapia
         # y nos anclamos exactamente en la dosis clínica relevante (OARs y PTV).
-        dosis_zoom_clinico = np.percentile(pool_global, 95)
-        dosis_zoom_clinico = dosis_zoom_clinico * 1.25  # Añadimos un 25% de espacio en blanco a la derecha para que respire
+        dosis_zoom_clinico = float(np.percentile(pool_global, 95)) * 1.25  # 25% de espacio a la derecha
+        dosis_zoom_clinico = max(1.0, min(dosis_zoom_clinico, dosis_max_global * 1.05))
 
         # ==========================================================
         # 3. DIBUJAR LA GRÁFICA EN SLICER
@@ -2149,6 +2179,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         else:
             plotChartNode.SetYAxisTitle("Relative Volume (%)")
 
+        max_volumen_eje = 0.0
         for curva in curvas_a_dibujar:
             tableNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTableNode", f"DVH_Data_{curva['name']}")
             dose_col = vtk.vtkDoubleArray()
@@ -2156,21 +2187,18 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             vol_col = vtk.vtkDoubleArray()
             vol_col.SetName("Volume")
 
-            # Llenamos la tabla hasta el límite del órgano
+            # Llenamos la tabla con la curva completa
             for d, v in zip(curva['bins'][:-1], curva['vols']):
-                if d <= curva['limit']:
-                    dose_col.InsertNextValue(d)
-                    vol_col.InsertNextValue(v)
-
-            # Forzar caída a cero para que la curva se vea completa
-            if curva['limit'] < curva['max']:
-                dose_col.InsertNextValue(curva['limit'] + 0.1)
-                vol_col.InsertNextValue(0.0)
+                dose_col.InsertNextValue(d)
+                vol_col.InsertNextValue(v)
+            if len(curva['vols']) > 0:
+                max_volumen_eje = max(max_volumen_eje, float(curva['vols'][0]))
 
             tableNode.AddColumn(dose_col)
             tableNode.AddColumn(vol_col)
 
             seriesNode = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLPlotSeriesNode", curva['name'])
+            self._dvh_series_ids.append(seriesNode.GetID())
             seriesNode.SetAndObserveTableNodeID(tableNode.GetID())
             seriesNode.SetXColumnName("Dose")
             seriesNode.SetYColumnName("Volume")
@@ -2179,25 +2207,132 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             seriesNode.SetPlotType(slicer.vtkMRMLPlotSeriesNode.PlotTypeScatter)
             seriesNode.SetMarkerStyle(slicer.vtkMRMLPlotSeriesNode.MarkerStyleNone)
             seriesNode.SetColor(curva['color'][0], curva['color'][1], curva['color'][2])
+            seriesNode.SetLineWidth(2)
 
             plotChartNode.AddAndObservePlotSeriesNodeID(seriesNode.GetID())
 
+        # Tamaño de letra de la leyenda según cuántas estructuras haya
+        n_curvas = len(curvas_a_dibujar)
+        plotChartNode.SetLegendFontSize(14 if n_curvas <= 10 else (12 if n_curvas <= 18 else 10))
+
         # ==========================================================
-        # 4. APLICAR EL ZOOM CLÍNICO
+        # 4. LÍMITES DE NAVEGACIÓN Y ZOOM CLÍNICO
         # ==========================================================
+        # Ningún zoom ni desplazamiento puede salir de [0, dosis máxima] x [0, volumen máximo]
+        if is_absolute_volume:
+            y_limite = max(0.1, max_volumen_eje * 1.05)
+        else:
+            y_limite = 105.0
+        self._dvh_x_limit = dosis_max_global * 1.05
+        self._dvh_y_limit = y_limite
+        self._dvh_clinical_x = dosis_zoom_clinico
+
         plotChartNode.SetXAxisRangeAuto(False)
         plotChartNode.SetXAxisRange(0, dosis_zoom_clinico)
-
-        if not is_absolute_volume:
-            plotChartNode.SetYAxisRangeAuto(False)
-            plotChartNode.SetYAxisRange(0, 105)
+        plotChartNode.SetYAxisRangeAuto(False)
+        plotChartNode.SetYAxisRange(0, y_limite)
 
         layoutManager.setLayout(slicer.vtkMRMLLayoutNode.SlicerLayoutFourUpPlotView)
         plotWidget = layoutManager.plotWidget(0)
         plotViewNode = plotWidget.mrmlPlotViewNode()
         plotViewNode.SetPlotChartNodeID(plotChartNode.GetID())
 
+        self._dvh_chart_node = plotChartNode
+        self.addObserver(plotChartNode, vtk.vtkCommand.ModifiedEvent, self._onDvhChartModified)
+
+        self.applyDvhLegendStyle()
+
         slicer.util.showStatusMessage("DVH Successfully generated with Intelligent Volumetric Zoom!")
+
+    # ==========================================================
+    # DVH: LEYENDA, ZOOM Y LÍMITES DE NAVEGACIÓN
+    # ==========================================================
+    def _getDvhPlotView(self):
+        layoutManager = slicer.app.layoutManager()
+        if layoutManager.plotViewCount < 1:
+            return None
+        return layoutManager.plotWidget(0).plotView()
+
+    def applyDvhLegendStyle(self, *args):
+        """Coloca la leyenda fuera de la gráfica (a la derecha), dentro, u oculta."""
+        import vtk
+        chart_node = getattr(self, '_dvh_chart_node', None)
+        if chart_node is None or not slicer.mrmlScene.IsNodePresent(chart_node):
+            return
+        mode = self.dvh_legend_combo.currentIndex
+        chart_node.SetLegendVisibility(mode != 2)
+
+        plot_view = self._getDvhPlotView()
+        if plot_view is None:
+            return
+        try:
+            legend = plot_view.chart().GetLegend()
+            # Fuera de la gráfica: el área de las curvas se encoge para dejarle espacio a la leyenda
+            legend.SetInline(mode != 0)
+            legend.SetHorizontalAlignment(vtk.vtkChartLegend.RIGHT)
+            legend.SetVerticalAlignment(vtk.vtkChartLegend.TOP)
+            plot_view.scene().SetDirty(True)
+            plot_view.update()
+        except Exception as e:
+            logging.warning(f"Could not set DVH legend position: {e}")
+
+    def _onDvhChartModified(self, caller=None, event=None):
+        # Se difiere para no modificar el nodo dentro de su propio evento de interacción
+        if getattr(self, '_dvh_clamp_pending', False):
+            return
+        self._dvh_clamp_pending = True
+        qt.QTimer.singleShot(0, self._clampDvhAxes)
+
+    @staticmethod
+    def _clampRange(r0, r1, limit):
+        """Mantiene el rango dentro de [0, limit] conservando el nivel de zoom."""
+        width = r1 - r0
+        if width <= 0:
+            return 0.0, limit
+        if width >= limit:
+            return 0.0, limit
+        if r0 < 0:
+            r0, r1 = 0.0, width
+        if r1 > limit:
+            r0, r1 = limit - width, limit
+        return r0, r1
+
+    def _clampDvhAxes(self):
+        self._dvh_clamp_pending = False
+        chart_node = getattr(self, '_dvh_chart_node', None)
+        if chart_node is None or not slicer.mrmlScene.IsNodePresent(chart_node):
+            return
+        x0, x1 = chart_node.GetXAxisRange()
+        y0, y1 = chart_node.GetYAxisRange()
+        nx0, nx1 = self._clampRange(x0, x1, self._dvh_x_limit)
+        ny0, ny1 = self._clampRange(y0, y1, self._dvh_y_limit)
+        tol = 1e-6
+        if (abs(nx0 - x0) > tol or abs(nx1 - x1) > tol or abs(ny0 - y0) > tol or abs(ny1 - y1) > tol
+                or chart_node.GetXAxisRangeAuto() or chart_node.GetYAxisRangeAuto()):
+            wasModified = chart_node.StartModify()
+            chart_node.SetXAxisRangeAuto(False)
+            chart_node.SetYAxisRangeAuto(False)
+            chart_node.SetXAxisRange(nx0, nx1)
+            chart_node.SetYAxisRange(ny0, ny1)
+            chart_node.EndModify(wasModified)
+
+    def _setDvhXRange(self, x_max):
+        chart_node = getattr(self, '_dvh_chart_node', None)
+        if chart_node is None or not slicer.mrmlScene.IsNodePresent(chart_node):
+            slicer.util.warningDisplay("Generate the DVH first (Show DVH).")
+            return
+        wasModified = chart_node.StartModify()
+        chart_node.SetXAxisRangeAuto(False)
+        chart_node.SetYAxisRangeAuto(False)
+        chart_node.SetXAxisRange(0, x_max)
+        chart_node.SetYAxisRange(0, self._dvh_y_limit)
+        chart_node.EndModify(wasModified)
+
+    def onDvhClinicalZoom(self, *args):
+        self._setDvhXRange(getattr(self, '_dvh_clinical_x', 1.0))
+
+    def onDvhFullRange(self, *args):
+        self._setDvhXRange(getattr(self, '_dvh_x_limit', 1.0))
 
     def resetResultsDisplay(self):
         """Limpia de forma segura los datos anteriores de las métricas y el DVH."""
