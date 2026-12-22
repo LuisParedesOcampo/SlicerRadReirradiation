@@ -15,9 +15,9 @@ Version 3.1 focuses on dose visualization, DVH usability (especially for brachyt
 - **Bounded DVH navigation:** Zoom and pan stay within [0, dose limit] × [0, volume limit]; the plot never drifts into empty negative space. Mouse-wheel zoom is centered on the cursor and reverses exactly. New **Clinical Zoom** and **Full Dose Range** buttons.
 - **DVH legend outside the plot:** The legend is placed on the right side, outside the curves, with font size adapted to the number of structures (options: right side, inside, hidden).
 - **Reliable DVH tooltips:** Dose/volume values now appear when hovering any part of a curve, including steep fall-offs.
-- **Smart DICOM Loader fix:** With 3 or more studies, choosing the RT1/RT2 dates in the *Multiple Studies Detected* dialog now loads the data correctly (it previously did nothing). A warning is shown if the RT1 date is later than RT2.
-- **Fast Load with structure selection:** New button in Panel 1 that loads the CT, the dose and only the structures you choose for RT1 and RT2, and assigns them automatically. Unused structures (body, couch, rings...) no longer slow down the loading.
-- **New Analysis (Clear All Data):** New button in Panel 1 that clears the whole scene, frees memory and resets every panel before loading a new patient. Panels also reset on *File > Close Scene*. If several patients are loaded, Auto-match and Manual-match offer to remove the other patients and previous results.
+- **Fast Load with structure selection:** New button in Panel 1 that loads the CT, the dose and only the structures you choose for RT1 and RT2, and assigns them automatically. Unused structures (body, couch, rings...) no longer slow down the loading. It replaces the date-based *Auto-match* button.
+- **More robust Manual-match:** It is always available as a backup and does not depend on Fast Load. It now also works with data without DICOM information, supports the same person registered with two patient IDs, and keeps the study dates for the PDF report.
+- **New Analysis (Clear All Data):** New button in Panel 1 that clears the whole scene, frees memory and resets every panel before loading a new patient. Panels also reset on *File > Close Scene*. If several patients are loaded, Manual-match offers to remove the other patients and previous results.
 
 ## 🚀 What's New in Version 3.0 (Major Clinical Update)
 
@@ -165,9 +165,9 @@ Launching the Module:
 
 **2. Panel 1: Load Reirradiation Data**
 
-Launch the **RadReirradiation** module. If data from a previous analysis is still loaded, click **New Analysis (Clear All Data)** first: it clears the scene, frees memory and resets every panel. Then load the new patient from the DICOM browser.
+Launch the **RadReirradiation** module. If data from a previous analysis is still loaded, click **New Analysis (Clear All Data)** first: it clears the scene, frees memory and resets every panel. Then load the new patient with one of these two methods.
 
-**Option A: Fast Load (recommended for large structure sets)**
+**Option A: Fast Load (default method)**
 
 SlicerRT builds a 3D surface for every structure of an RTSTRUCT while loading it, even for structures that are never analyzed. **Fast Load: Select Data and Structures** loads only the ones you need. It replaces the *Load* step of the DICOM browser:
 
@@ -177,23 +177,21 @@ SlicerRT builds a 3D surface for every structure of an RTSTRUCT while loading it
 
 The original RTSTRUCT is never modified, and the selected structures are built by SlicerRT with their original contours. If you need another structure later, click **Add Structures**; there is no need to reload the patient. Fast Load clears the scene before loading.
 
-**Option B: Data already loaded from the DICOM browser**
+**Option B: Manual-match (backup method)**
 
-Use the **Load Data: Auto-match (by date)** button to automatically scan the DICOM database, identify the loaded patient, and assign the correct CTs, Doses, and RTSTRUCTs based on chronological order. 
-- If multiple treatment dates are detected, a dialog will prompt you to select the dates to compare (RT1 = previous, RT2 = current). A warning appears if the RT1 date is later than RT2.
-- If more than one patient is loaded, after choosing the patient you will be offered to remove the others (and previous results) from the scene.
-- If your TPS exported the data on the exact same date, use the **Manual-match** button to bypass the strict date filter.
-- **Sequential Boosts:** If either plan includes a boost, check the *Add Sequential Boost* box. A fail-safe mechanism ensures you manually assign the Base Dose and Boost Dose to prevent clinical swapping errors.
-  
-<img width="638" height="535" alt="LOAD DATA" src="https://github.com/user-attachments/assets/245f0880-b254-454f-8c92-274c16ab7b7d" />
+Use it whenever Fast Load cannot read your data. It does not depend on Fast Load: it works with whatever is in the scene.
 
-While the **Auto-match (by date)** algorithm is designed to handle 95% of standard clinical workflows, the **Manual-match** mode acts as a critical fail-safe. It temporarily removes the strict DICOM chronological filters, allowing the medical physicist to freely assign any loaded volume to any specific role.
+1. Load the CT, RD and RS files from the DICOM browser (see *Importing into 3D Slicer*), or open a saved Slicer scene.
+2. Click **Load Data: Manual-match**. If more than one patient is loaded, choose one; you will be offered to remove the others. If they are the same person with different patient IDs, choose *All of them*.
+3. Assign each CT, dose and structure set to RT1 or RT2. The study dates appear in the panel titles, with a notice if RT1 is later than RT2.
 
 **When to use Manual-match:**
-- **Auto-match Failure or Misassignment:** If the algorithm fails to group the CT, RTDOSE, and RTSTRUCT correctly due to missing, corrupted, or anonymized DICOM metadata (e.g., stripped `StudyDate` tags).
-- **Same-Day Consolidations:** When the Treatment Planning System (TPS) exports both the historical dose and the current plan under the exact same date and timestamp, making chronological sorting impossible.
-- **Complex Multi-Plan Scenarios:** When dealing with multiple sum plans, composite doses, or comparative evaluations where the user needs absolute, granular control over which specific dose matrix is assigned to RT1 (Previous) or RT2 (Current).
-- **External Data Imports:** When importing imaging or dose matrices from third-party software (like synthetic CTs or external Monte Carlo dose engines) that do not conform to standard TPS DICOM hierarchy trees.
+- **Fast Load failure:** Missing, corrupted or anonymized DICOM metadata.
+- **Different patient IDs:** The previous treatment was exported with another patient ID.
+- **Saved scenes and external data:** Slicer scenes, synthetic CTs or external Monte Carlo doses that do not come from the DICOM database. Volumes without DICOM information are not filtered by type, so check each assignment.
+
+**Sequential Boosts:** Check the *Add Sequential Boost* box and assign the base dose and the boost dose yourself.
+
 **Assigning Volumes:**
   
 <img width="635" height="539" alt="manual load" src="https://github.com/user-attachments/assets/7939ab9b-5ee4-4270-b10c-4eb5137d95fd" />

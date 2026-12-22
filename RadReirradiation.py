@@ -88,32 +88,17 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         fast_load_layout.addWidget(self.add_structures_button, 3)
         loadDataFormLayout.addRow(fast_load_layout)
 
-        load_buttons_layout = qt.QHBoxLayout()
-
-        # Botón Principal (Automático) - Mantenemos la lógica intacta
-        self.auto_detect_button = qt.QPushButton("Load Data: Auto-match (by date)")
-        self.auto_detect_button.setStyleSheet(
-            "background-color: #8e44ad; color: white; padding: 5px; font-weight: bold;")
-        self.auto_detect_button.setToolTip(
-            "It scans the DICOM hierarchy, automatically separates the old study from the new one, and prevents data cross-contamination.")
-
-        # Botón Secundario (Manual Override)
+        # Backup method: works with whatever is in the scene and does not depend on Fast Load
         self.manual_load_button = qt.QPushButton("Load Data: Manual-match")
         self.manual_load_button.setStyleSheet(
             "background-color: #e67e22; color: white; padding: 5px; font-weight: bold;")
         self.manual_load_button.setToolTip(
-            "Unlock the selectors to manually assign each volume (CT, Dose, Structures) per patient.")
-
-        # Añadimos los botones al layout horizontal (Proporción 70% Automático / 30% Manual)
-        load_buttons_layout.addWidget(self.auto_detect_button, 7)
-        load_buttons_layout.addWidget(self.manual_load_button, 3)
-
-        # Añadimos el layout horizontal al formulario
-        loadDataFormLayout.addRow(load_buttons_layout)
-
-        # Conexiones
-        self.auto_detect_button.connect('clicked(bool)', self.onAutoDetectStudies)
+            "Backup method if Fast Load cannot read your data.\n"
+            "Load the files from the DICOM module (or open a saved scene), click here and assign each CT, dose\n"
+            "and structure set by hand.")
         self.manual_load_button.connect('clicked(bool)', self.onManualLoadClicked)
+        loadDataFormLayout.addRow(self.manual_load_button)
+        self._manual_patient_name = None  # Only set while Manual-match is active
 
         # =======================================================
         # GRUPO 1: DATOS PREVIOS (MÓVILES) -> Etiqueta "PREV"
@@ -786,6 +771,11 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                                              lambda node: self.attemptSilentFractionExtraction(node,
                                                                                                self.fractions_b_spinbox))
 
+        # Manual-match: the study dates in the titles (used by the PDF report) follow the selection
+        for selector in (self.moving_ct_selector, self.moving_dose_selector,
+                         self.fixed_ct_selector, self.fixed_dose_selector):
+            selector.connect('currentNodeChanged(vtkMRMLNode*)', self._updateManualTitles)
+
         # Empuja todo hacia arriba para que quede ordenado
         self.layout.addStretch(1)
 
@@ -860,6 +850,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.base_translation = [0.0, 0.0, 0.0]
 
         # Selectores de nodos
+        self._manual_patient_name = None
         self._setSelectorsMode("STRICT")
         for attr, w in list(self.__dict__.items()):
             if isinstance(w, slicer.qMRMLNodeComboBox):
@@ -912,11 +903,17 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     # ====================================================================================================================
     # FAST LOAD: CT, DOSE AND ONLY THE SELECTED STRUCTURES
     # ====================================================================================================================
+    def _offerManualLoad(self, message):
+        """Explains why there is nothing to work with and leads the user to the manual method."""
+        if slicer.util.confirmYesNoDisplay(
+                f"{message}\n\nTo load the data manually, load the files from the DICOM module, come back to "
+                "RadReirradiation and click 'Load Data: Manual-match'.\n\nOpen the DICOM module now?",
+                windowTitle="Manual Load"):
+            slicer.util.selectModule("DICOM")
+
     def _checkFastLoadRequirements(self):
         if not slicer.dicomDatabase or not slicer.dicomDatabase.isOpen:
-            slicer.util.warningDisplay(
-                "The DICOM database is not open. Open the DICOM module once and try again.",
-                windowTitle="Fast Load")
+            self._offerManualLoad("The DICOM database is not open, so its data cannot be read.")
             return False
         if 'DicomRtImportExportPlugin' not in getattr(slicer.modules, 'dicomPlugins', {}):
             slicer.util.warningDisplay(
@@ -928,8 +925,14 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     def onFastLoadClicked(self, *args):
         if not self._checkFastLoadRequirements():
             return
-        dialog = _FastLoadDialog(self.logic)
-        if not dialog.exec_():
+        try:
+            dialog = _FastLoadDialog(self.logic)
+            accepted = dialog.exec_()
+        except Exception as e:
+            logging.exception("Fast Load could not read the DICOM database")
+            self._offerManualLoad(f"Fast Load could not read the DICOM database:\n{str(e)}")
+            return
+        if not accepted:
             return
         selection = dialog.selection
 
@@ -968,19 +971,20 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     missing += [f"{label}: {name}" for name in not_loaded]
                 else:
                     node = self.logic.loadRtFile(item["file"], "vtkMRMLScalarVolumeNode")
+                    if node is None:
+                        raise RuntimeError(f"The file {os.path.basename(item['file'])} did not produce a dose volume.")
                 loaded[(prefix, kind)] = node
                 logging.info(f"Fast Load: {label} {kind} loaded in {time.time() - step_start:.1f} s")
+            self._assignFastLoadedNodes(selection, loaded)
         except Exception as e:
             logging.exception("Fast Load failed")
             progress.close()
             # Never leave a half-loaded patient in the scene
             slicer.mrmlScene.Clear(0)
-            slicer.util.errorDisplay(f"Fast Load failed and the scene was cleared:\n{str(e)}",
-                                     windowTitle="Fast Load")
+            self._offerManualLoad(f"Fast Load failed and the scene was cleared:\n{str(e)}")
             return
         progress.close()
 
-        self._assignFastLoadedNodes(selection, loaded)
         elapsed = time.time() - start
         logging.info(f"Fast Load: total time {elapsed:.1f} s")
         slicer.util.showStatusMessage(f"Fast Load completed in {elapsed:.0f} s for {selection['patient']}")
@@ -1000,6 +1004,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             volume_type = "DOSE" if kind == "BOOST" else kind
             node.SetAttribute("RadReirradiationRole", f"{prefix}_{volume_type}")
             node.SetAttribute("VolumeType", volume_type)
+        self._manual_patient_name = None
         self._setSelectorsMode("STRICT")
         slicer.app.processEvents()
 
@@ -1105,235 +1110,14 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     # ====================================================================================================================
     # FUNCIONES CONECTADAS
     # ==================================================================================================================
-    def onAutoDetectStudies(self):
-        slicer.util.showStatusMessage("Scanning DICOM database...")
-        slicer.app.processEvents()
-
-        # =======================================================
-        # PASO 0: LIMPIEZA GLOBAL Y REINICIO DE UI
-        # =======================================================
-        all_scene_nodes = list(slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")) + list(
-            slicer.util.getNodesByClass("vtkMRMLSegmentationNode"))
-
-        for node in all_scene_nodes:
-            node.RemoveAttribute("RadReirradiationRole")
-            node.RemoveAttribute("VolumeType")
-
-        # Restauramos la interfaz al modo estricto por defecto
-        self._setSelectorsMode("STRICT")
-        self.rt1_groupBox.setTitle("RT1: Previous Treatment (Moving)")
-        self.rt2_groupBox.setTitle("RT2: Current Plan (Fixed)")
-
-        shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
-        all_volumes = slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")
-
-        # =======================================================
-        # PASO 1: Identificar pacientes
-        # =======================================================
-        patients_dict = {}
-        for volume in all_volumes:
-            item_id = shNode.GetItemByDataNode(volume)
-            if item_id:
-                patient_id = shNode.GetItemAncestorAtLevel(item_id,
-                                                           slicer.vtkMRMLSubjectHierarchyConstants.GetDICOMLevelPatient())
-                if patient_id and patient_id != 0:
-                    if patient_id not in patients_dict:
-                        patients_dict[patient_id] = shNode.GetItemName(patient_id)
-
-        if not patients_dict:
-            slicer.util.warningDisplay("No DICOM patients found in the scene.")
-            return
-
-        target_patient_id = None
-
-        # =======================================================
-        # PASO 2: Resolver múltiples pacientes
-        # =======================================================
-        if len(patients_dict) > 1:
-            patient_names = list(patients_dict.values())
-            selected_name = qt.QInputDialog.getItem(None, "Multiple Patients", "Select patient:", patient_names, 0,
-                                                    False)
-            if not selected_name: return
-            for pid, pname in patients_dict.items():
-                if pname == selected_name:
-                    target_patient_id = pid
-                    break
-            if self._offerRemoveOtherPatients(shNode, target_patient_id, patients_dict):
-                all_volumes = slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")
-        else:
-            target_patient_id = list(patients_dict.keys())[0]
-
-        # Guardamos el nombre del paciente para usarlo en la UI
-        patient_name = patients_dict[target_patient_id]
-
-        # =======================================================
-        # PASO 3: Recolectar estudios SOLO del paciente seleccionado
-        # =======================================================
-        studies_dict = {}
-        for volume in all_volumes:
-            item_id = shNode.GetItemByDataNode(volume)
-            if item_id:
-                patient_id = shNode.GetItemAncestorAtLevel(item_id,
-                                                           slicer.vtkMRMLSubjectHierarchyConstants.GetDICOMLevelPatient())
-                if patient_id == target_patient_id:
-                    study_item_id = shNode.GetItemAncestorAtLevel(item_id,
-                                                                  slicer.vtkMRMLSubjectHierarchyConstants.GetDICOMLevelStudy())
-                    if study_item_id:
-                        study_date = shNode.GetItemAttribute(study_item_id, 'DICOM.StudyDate')
-                        if study_date and study_item_id not in studies_dict:
-                            studies_dict[study_item_id] = study_date
-
-        # =======================================================
-        # PASO 3.1: CASO ESPECIAL - UN SOLO ESTUDIO
-        # =======================================================
-        if len(studies_dict) < 2:
-            single_study_id = list(studies_dict.keys())[0]
-            single_date = studies_dict[single_study_id]
-
-            manual_override = slicer.util.confirmOkCancelDisplay(
-                f"Only one study was detected. ({single_date}) for the patient/data set '{patient_name}'.\n\n"
-                "This occurs with exports or plan consolidations on the same date..\n\n"
-                "Do you want to unlock the selectors to assign the files manually?",
-                windowTitle="Manual Mode"
-            )
-
-            if manual_override:
-                self._tagNodesForManualMode(shNode, single_study_id)
-                self._setSelectorsMode("MANUAL")
-
-                fmt_date = f"{single_date[:4]}-{single_date[4:6]}-{single_date[6:]}" if single_date and len(
-                    single_date) == 8 else "Unknown"
-
-                # NUEVO: Título con Nombre + Fecha para un solo estudio
-                self.rt1_groupBox.setTitle(
-                    f"RT1: Previous Treatment (Moving)  [ {patient_name} | Date: {fmt_date} | MANUAL ]")
-                self.rt2_groupBox.setTitle(f"RT2: Current Plan (Fixed)  [ {patient_name} | Date: {fmt_date} | MANUAL ]")
-
-                slicer.util.showStatusMessage("Manual selection mode unlocked. Please assign the files..")
-            return
-
-        sorted_studies = sorted(studies_dict.items(), key=lambda x: x[1])
-
-        def format_dicom_date(d):
-            return f"{d[:4]}-{d[4:6]}-{d[6:]}" if d and len(d) == 8 else (d or "Unknown")
-
-        # =======================================================
-        # PASO 3.5: Resolver múltiples fechas (Más de 2 estudios)
-        # =======================================================
-        if len(sorted_studies) > 2:
-            dialog = qt.QDialog()
-            dialog.setWindowTitle("Multiple Studies Detected")
-            dialog.setMinimumWidth(350)
-            layout = qt.QFormLayout(dialog)
-            layout.addRow(qt.QLabel("This patient has multiple studies.\nPlease select the dates to compare:"))
-
-            rt1_combo = qt.QComboBox()
-            rt2_combo = qt.QComboBox()
-
-            for study_id, raw_date in sorted_studies:
-                formatted_date = format_dicom_date(raw_date)
-                rt1_combo.addItem(formatted_date, study_id)
-                rt2_combo.addItem(formatted_date, study_id)
-
-            rt1_combo.setCurrentIndex(0)
-            rt2_combo.setCurrentIndex(len(sorted_studies) - 1)
-
-            layout.addRow("RT1 (Previous):", rt1_combo)
-            layout.addRow("RT2 (Current):", rt2_combo)
-
-            buttonBox = qt.QDialogButtonBox()
-            okButton = qt.QPushButton("OK")
-            okButton.setDefault(True)
-            cancelButton = qt.QPushButton("Cancel")
-
-            buttonBox.addButton(okButton, qt.QDialogButtonBox.AcceptRole)
-            buttonBox.addButton(cancelButton, qt.QDialogButtonBox.RejectRole)
-            layout.addRow("", buttonBox)
-
-            buttonBox.accepted.connect(dialog.accept)
-            buttonBox.rejected.connect(dialog.reject)
-
-            if not dialog.exec_():
-                slicer.util.showStatusMessage("Study selection cancelled.")
-                return
-
-            prev_study_id = rt1_combo.currentData
-            curr_study_id = rt2_combo.currentData
-
-            if prev_study_id == curr_study_id:
-                slicer.util.warningDisplay(
-                    "RT1 and RT2 cannot be the same date in automatic mode. Operation cancelled..")
-                return
-
-            prev_date_raw = studies_dict[prev_study_id]
-            curr_date_raw = studies_dict[curr_study_id]
-
-            if prev_date_raw > curr_date_raw:
-                if not slicer.util.confirmYesNoDisplay(
-                        f"RT1 (Previous) date {format_dicom_date(prev_date_raw)} is later than "
-                        f"RT2 (Current) date {format_dicom_date(curr_date_raw)}.\n\nContinue anyway?",
-                        windowTitle="Check Study Dates"):
-                    return
-        else:
-            prev_study_id, prev_date_raw = sorted_studies[0]
-            curr_study_id, curr_date_raw = sorted_studies[-1]
-
-        # =======================================================
-        # PASO 4: Ordenar, Etiquetar y Asignar
-        # (Fuera del if/else: aplica tanto a 2 estudios como a la selección de fechas con 3 o más)
-        # =======================================================
-        prev_date_str = format_dicom_date(prev_date_raw)
-        curr_date_str = format_dicom_date(curr_date_raw)
-
-        self.rt1_groupBox.setTitle(f"RT1: Previous Treatment (Moving)  [ {patient_name} | Date: {prev_date_str} ]")
-        self.rt2_groupBox.setTitle(f"RT2: Current Plan (Fixed)  [ {patient_name} | Date: {curr_date_str} ]")
-
-        self._tagNodesInStudy(shNode, prev_study_id, "PREV")
-        self._tagNodesInStudy(shNode, curr_study_id, "CURR")
-
-        # Asignación de RT1 (Previo)
-        self._autoSelectLatestNode(self.moving_ct_selector)
-        self._autoSelectDoseNode(self.moving_dose_selector, "PREVIOUS (RT1)")  # <-- Motor de seguridad
-        self._autoSelectLatestNode(self.moving_rtstruct_selector)
-
-        # Asignación de RT2 (Actual)
-        self._autoSelectLatestNode(self.fixed_ct_selector)
-        self._autoSelectDoseNode(self.fixed_dose_selector, "CURRENT (RT2)")  # <-- Motor de seguridad
-        self._autoSelectLatestNode(self.fixed_rtstruct_selector)
-
-        self.autoSelectLatestRTStruct()
-        slicer.util.showStatusMessage(f"Data isolated for patient: {patient_name}")
-    #===============================================================================================================
-    def _autoSelectDoseNode(self, selector, study_type):
-        """
-        Regla de seguridad clínica (Fail-Safe):
-        Asigna la dosis automáticamente si hay solo 1. Si hay múltiples (Boost),
-        fuerza la selección manual para evitar intercambios accidentales.
-        """
-        import slicer
-        node_count = selector.nodeCount()
-
-        if node_count == 1:
-            # Solo hay un plan, lo asignamos con seguridad
-            selector.setCurrentNodeIndex(0)
-        elif node_count > 1:
-            # Hay un plan base y un boost (o más). Bloqueamos la auto-asignación.
-            selector.setCurrentNode(None)
-
-            # Alerta al usuario
-            slicer.util.warningDisplay(
-                f"Attention: Detected {node_count} RTDOSE files in {study_type}.\n\n"
-                "To ensure clinical safety, the algorithm will NOT automatically assign the dose.\n"
-                "Please open the menu and manually select which one is the Base Dose and which one is the Boost.",
-                windowTitle="Safety Validation: Multiple Doses"
-            )
-        else:
-            selector.setCurrentNode(None)
     # ==========================================================
     # FUNCIONES AUXILIARES PARA EL MODO MANUAL INTELIGENTE
     # ==========================================================
     def _setSelectorsMode(self, mode):
-        """Alterna los filtros de la interfaz entre el modo estricto (por fechas) y el manual (por tipo de archivo)"""
+        """Filters of the Panel 1 selectors:
+        STRICT: only the nodes that Fast Load assigned to each role.
+        MANUAL: any node of the right type (CT, dose, structures).
+        OPEN:   any volume or segmentation, for data without DICOM information."""
         # Limpiar atributos actuales
         selectors = [
             (self.moving_ct_selector, "vtkMRMLScalarVolumeNode"),
@@ -1347,6 +1131,10 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         for selector, node_type in selectors:
             selector.removeAttribute(node_type, "RadReirradiationRole")
             selector.removeAttribute(node_type, "VolumeType")
+        for selector in (self.moving_boost_dose_selector, self.fixed_boost_dose_selector):
+            selector.removeAttribute("vtkMRMLScalarVolumeNode", "VolumeType")
+            if mode != "OPEN":
+                selector.addAttribute("vtkMRMLScalarVolumeNode", "VolumeType", "DOSE")
 
         if mode == "STRICT":
             self.moving_ct_selector.addAttribute("vtkMRMLScalarVolumeNode", "RadReirradiationRole", "PREV_CT")
@@ -1367,163 +1155,99 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self.fixed_dose_selector.addAttribute("vtkMRMLScalarVolumeNode", "VolumeType", "DOSE")
             self.fixed_rtstruct_selector.addAttribute("vtkMRMLSegmentationNode", "VolumeType", "RS")
 
-    def _tagNodesForManualMode(self, shNode, study_item_id):
-        """Inyecta una etiqueta genérica a todos los archivos de un estudio para proteger su modalidad (CT vs DOSE)"""
-        children = vtk.vtkIdList()
-        shNode.GetItemChildren(study_item_id, children, True)
+    @staticmethod
+    def _isDoseVolume(node):
+        return ("DOSE" in node.GetName().upper() or bool(node.GetAttribute("DicomRtImport.DoseVolume"))
+                or node.GetAttribute("DICOM.Modality") == "RTDOSE")
 
-        for i in range(children.GetNumberOfIds()):
-            child_id = children.GetId(i)
-            data_node = shNode.GetItemDataNode(child_id)
-            if data_node:
-                if data_node.IsA("vtkMRMLScalarVolumeNode"):
-                    node_name = data_node.GetName().upper()
-                    if "DOSE" in node_name:
-                        data_node.SetAttribute("VolumeType", "DOSE")
-                    else:
-                        data_node.SetAttribute("VolumeType", "CT")
-                elif data_node.IsA("vtkMRMLSegmentationNode"):
-                    data_node.SetAttribute("VolumeType", "RS")
-
-    def _tagNodesInStudy(self, shNode, study_item_id, role_prefix):
-        """Inyecta el rol combinado de Estudio y Modalidad (ej. PREV_CT) Y la etiqueta para los Boosts."""
-        children = vtk.vtkIdList()
-        shNode.GetItemChildren(study_item_id, children, True)
-
-        for i in range(children.GetNumberOfIds()):
-            child_id = children.GetId(i)
-            data_node = shNode.GetItemDataNode(child_id)
-            if data_node:
-                # 1. Si es un volumen (CT o Dosis)
-                if data_node.IsA("vtkMRMLScalarVolumeNode"):
-                    node_name = data_node.GetName().upper()
-                    if "DOSE" in node_name:
-                        data_node.SetAttribute("RadReirradiationRole", f"{role_prefix}_DOSE")
-                        data_node.SetAttribute("VolumeType", "DOSE")  # <-- FIX: Necesario para el Boost
-                    else:
-                        data_node.SetAttribute("RadReirradiationRole", f"{role_prefix}_CT")
-                        data_node.SetAttribute("VolumeType", "CT")  # <-- FIX: Etiqueta de respaldo
-
-                # 2. Si es una estructura (RTSTRUCT)
-                elif data_node.IsA("vtkMRMLSegmentationNode"):
-                    data_node.SetAttribute("RadReirradiationRole", f"{role_prefix}_RS")
-                    data_node.SetAttribute("VolumeType", "RS")  # <-- FIX: Etiqueta de respaldo
-
-    def _autoSelectLatestNode(self, selector):
-        """Obliga al selector a escoger el último elemento de la lista (suele ser el más reciente o la iteración final)."""
-        node_count = selector.nodeCount()
-        if node_count > 0:
-            selector.setCurrentNodeIndex(node_count - 1)
-
-    def onManualLoadClicked(self):
-        """Habilita la asignación manual validando previamente al paciente."""
-        import qt
-        import slicer
-        import vtk
-
-        slicer.util.showStatusMessage("Initializing Manual Load Mode...")
-        slicer.app.processEvents()
-
-        # =======================================================
-        # PASO 0: LIMPIEZA GLOBAL Y REINICIO DE UI
-        # =======================================================
-        all_scene_nodes = list(slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")) + list(
-            slicer.util.getNodesByClass("vtkMRMLSegmentationNode"))
-
-        for node in all_scene_nodes:
-            node.RemoveAttribute("RadReirradiationRole")
-            node.RemoveAttribute("VolumeType")
-
-        if hasattr(self, '_setSelectorsMode'):
-            self._setSelectorsMode("STRICT")
-
-        self.rt1_groupBox.setTitle("RT1: Previous Treatment (Moving)")
-        self.rt2_groupBox.setTitle("RT2: Current Plan (Fixed)")
-
-        shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
-        all_volumes = slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")
-
-        # =======================================================
-        # PASO 1: Identificar pacientes en la escena
-        # =======================================================
-        patients_dict = {}
-        for volume in all_volumes:
-            item_id = shNode.GetItemByDataNode(volume)
-            if item_id:
-                patient_id = shNode.GetItemAncestorAtLevel(item_id,
-                                                           slicer.vtkMRMLSubjectHierarchyConstants.GetDICOMLevelPatient())
-                if patient_id and patient_id != 0:
-                    if patient_id not in patients_dict:
-                        patients_dict[patient_id] = shNode.GetItemName(patient_id)
-
-        if not patients_dict:
-            slicer.util.warningDisplay("No DICOM patients found in the scene.")
+    def onManualLoadClicked(self, *args):
+        """Backup loading method: the user assigns by hand any data that is already in the scene."""
+        nodes = (list(slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode"))
+                 + list(slicer.util.getNodesByClass("vtkMRMLSegmentationNode")))
+        if not nodes:
+            self._offerManualLoad("There is no data in the scene.")
             return
 
-        target_patient_id = None
+        # DICOM patient of each node (0: no DICOM information)
+        shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
+        patient_level = slicer.vtkMRMLSubjectHierarchyConstants.GetDICOMLevelPatient()
+        owners = {}
+        patients = {}
+        for node in nodes:
+            item_id = shNode.GetItemByDataNode(node)
+            patient_id = shNode.GetItemAncestorAtLevel(item_id, patient_level) if item_id else 0
+            owners[node.GetID()] = patient_id
+            if patient_id:
+                patients[patient_id] = shNode.GetItemName(patient_id)
 
-        # =======================================================
-        # PASO 2: Resolver selección si hay múltiples pacientes
-        # =======================================================
-        if len(patients_dict) > 1:
-            patient_names = list(patients_dict.values())
-            selected_name = qt.QInputDialog.getItem(None, "Manual Mode", "Select patient to load manually:",
-                                                    patient_names, 0, False)
-            if not selected_name: return
-            for pid, pname in patients_dict.items():
-                if pname == selected_name:
-                    target_patient_id = pid
-                    break
-            if self._offerRemoveOtherPatients(shNode, target_patient_id, patients_dict):
-                all_volumes = slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")
-        else:
-            target_patient_id = list(patients_dict.keys())[0]
+        selected = set(patients)
+        if len(patients) > 1:
+            ids = list(patients)
+            # Numbered, because the same person can appear twice with the same name and different IDs
+            options = [f"{i}. {patients[pid]}" for i, pid in enumerate(ids, 1)]
+            options.append("All of them (same person with different patient IDs)")
+            choice = qt.QInputDialog.getItem(None, "Manual-match", "Select the patient to assign manually:",
+                                             options, 0, False)
+            if not choice:
+                return
+            index = options.index(choice)
+            if index < len(ids):
+                selected = {ids[index]}
+                if self._offerRemoveOtherPatients(shNode, ids[index], patients):
+                    nodes = (list(slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode"))
+                             + list(slicer.util.getNodesByClass("vtkMRMLSegmentationNode")))
 
-        # =======================================================
-        # PASO 3: Etiquetar recursivamente todos los nodos del paciente
-        # =======================================================
-        children = vtk.vtkIdList()
-        shNode.GetItemChildren(target_patient_id, children, True)
+        self._manual_patient_name = None  # No title updates while the selectors change
+        for node in nodes:
+            node.RemoveAttribute("RadReirradiationRole")
+            node.RemoveAttribute("VolumeType")
+            owner = owners[node.GetID()]
+            # Data without a patient (e.g. an external Monte Carlo dose) is offered too, except our own results
+            is_result = (node == getattr(self, "eqd2_node", None)
+                         or any(tag in node.GetName().upper() for tag in ("_RESAMPLED", "EQD2")))
+            if owner in selected or (not owner and not is_result):
+                if node.IsA("vtkMRMLSegmentationNode"):
+                    volume_type = "RS"
+                else:
+                    volume_type = "DOSE" if self._isDoseVolume(node) else "CT"
+                node.SetAttribute("VolumeType", volume_type)
+        # Without DICOM information the volume type is only a guess, so nothing is filtered out
+        self._setSelectorsMode("MANUAL" if patients else "OPEN")
 
-        for i in range(children.GetNumberOfIds()):
-            child_id = children.GetId(i)
-            data_node = shNode.GetItemDataNode(child_id)
-            if data_node:
-                # Si es un volumen (CT o DOSIS)
-                if data_node.IsA("vtkMRMLScalarVolumeNode"):
-                    node_name = data_node.GetName().upper()
-                    if "DOSE" in node_name:
-                        data_node.SetAttribute("VolumeType", "DOSE")
-                    else:
-                        data_node.SetAttribute("VolumeType", "CT")
-                # Si es una segmentación
-                elif data_node.IsA("vtkMRMLSegmentationNode"):
-                    data_node.SetAttribute("VolumeType", "RS")
+        # The user assigns everything from scratch
+        for selector in (self.moving_ct_selector, self.moving_dose_selector, self.moving_rtstruct_selector,
+                         self.fixed_ct_selector, self.fixed_dose_selector, self.fixed_rtstruct_selector):
+            selector.setCurrentNode(None)
 
-        # =======================================================
-        # PASO 4: Desbloquear Interfaz (Filtrado Seguro)
-        # =======================================================
-        # Activamos el modo manual que filtra solo por "VolumeType"
-        if hasattr(self, '_setSelectorsMode'):
-            self._setSelectorsMode("MANUAL")
-
-        patient_name = patients_dict[target_patient_id]
-
-        # Limpiamos los selectores para que el usuario asigne desde cero
-        self.moving_ct_selector.setCurrentNode(None)
-        self.moving_dose_selector.setCurrentNode(None)
-        self.moving_rtstruct_selector.setCurrentNode(None)
-        self.fixed_ct_selector.setCurrentNode(None)
-        self.fixed_dose_selector.setCurrentNode(None)
-        self.fixed_rtstruct_selector.setCurrentNode(None)
-
-        # Actualizamos los títulos para dejar claro el estado de la UI
-        self.rt1_groupBox.setTitle(f"RT1: Previous Treatment (Moving)  [ {patient_name} | MANUAL ]")
-        self.rt2_groupBox.setTitle(f"RT2: Current Plan (Fixed)  [ {patient_name} | MANUAL ]")
-
-        # Cargar set de estructuras en el selector automaticamente
+        self._manual_patient_name = " / ".join(patients[pid] for pid in patients if pid in selected) or "No DICOM patient"
+        self._updateManualTitles()
         self.autoSelectLatestRTStruct()
-        slicer.util.showStatusMessage(f"Manual mode unlocked for: {patient_name}. Please assign files.")
+        slicer.util.showStatusMessage(f"Manual mode unlocked for: {self._manual_patient_name}. Please assign files.")
+
+    def _getStudyDate(self, *nodes):
+        """Study date (YYYYMMDD) of the first node that has one, or ''."""
+        shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
+        study_level = slicer.vtkMRMLSubjectHierarchyConstants.GetDICOMLevelStudy()
+        for node in nodes:
+            item_id = shNode.GetItemByDataNode(node) if node else 0
+            study_id = shNode.GetItemAncestorAtLevel(item_id, study_level) if item_id else 0
+            date = shNode.GetItemAttribute(study_id, 'DICOM.StudyDate') if study_id else ""
+            if date:
+                return date
+        return ""
+
+    def _updateManualTitles(self, *args):
+        """Shows patient and study dates of the manual selection. The PDF report reads the dates from these titles."""
+        if self._manual_patient_name is None:
+            return
+        prev = self._getStudyDate(self.moving_dose_selector.currentNode(), self.moving_ct_selector.currentNode())
+        curr = self._getStudyDate(self.fixed_dose_selector.currentNode(), self.fixed_ct_selector.currentNode())
+        name = self._manual_patient_name
+        warning = " | CHECK: later than RT2" if prev and curr and prev > curr else ""
+        self.rt1_groupBox.setTitle(
+            f"RT1: Previous Treatment (Moving)  [ {name} | Date: {_formatDicomDate(prev)}{warning} | MANUAL ]")
+        self.rt2_groupBox.setTitle(
+            f"RT2: Current Plan (Fixed)  [ {name} | Date: {_formatDicomDate(curr)} | MANUAL ]")
 
     def onCenterButtonClicked(self):
 
@@ -4440,6 +4164,12 @@ class _FastLoadDialog(_BaseDialog):
         try:
             if 0 <= index < len(self.patients):
                 studies = self.logic.listStudies(self.patients[index][0])
+        except Exception as e:
+            logging.exception("Could not read the studies")
+            slicer.util.warningDisplay(
+                f"The studies of this patient could not be read:\n{str(e)}\n\n"
+                "Use the DICOM module and 'Load Data: Manual-match' instead.",
+                windowTitle="Fast Load", parent=self.dialog)
         finally:
             qt.QApplication.restoreOverrideCursor()
         # Oldest study as RT1 and newest as RT2
