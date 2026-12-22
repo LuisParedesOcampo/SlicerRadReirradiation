@@ -267,7 +267,7 @@ For every visible structure, you must configure:
 
 <img width="1917" height="881" alt="BOLOGICAL TABLE 2" src="https://github.com/user-attachments/assets/4efd0e94-b9fd-4ada-825e-62c2cc202caa" />
 
-Check the number of delivered/planned fractions for both the Base and Boost plans in Panel 1. Click **Calculate Cumulative EQD2 Dose**. The voxel-by-voxel LQ engine will compute the final biological dose and render an Eclipse-style color wash directly on the fixed CT.
+Check the number of delivered/planned fractions for both the Base and Boost plans in Panel 1. If a boost is checked but its dose or its number of fractions is missing, the calculation stops instead of leaving the boost out. Click **Calculate Cumulative EQD2 Dose**. The voxel-by-voxel LQ engine will compute the final biological dose and render an Eclipse-style color wash directly on the fixed CT.
 
 **Adjusting the Dose Colorwash:** Right below the calculate button, the *Dose Colorwash (Summed EQD2)* group lets you tune the display in real time:
 - **Dose range (Gy):** Lower handle = dose below this value is not colored. Upper handle = dose shown in the hottest color (red).

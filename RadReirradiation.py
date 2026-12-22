@@ -43,6 +43,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         ScriptedLoadableModuleWidget.__init__(self, parent)
         VTKObservationMixin.__init__(self)
         self.logic = None
+        self._hidden_boost_a_node = None
+        self._registered_boost_a_node = None
 
     def setup(self):
         ScriptedLoadableModuleWidget.setup(self)
@@ -853,7 +855,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._dvh_series_ids = []
         self.eqd2_node = None
         self._hidden_boost_a_node = None
-        self._hidden_boost_b_node = None
+        self._registered_boost_a_node = None
         self.manual_transform_node = None
         self.base_translation = [0.0, 0.0, 0.0]
 
@@ -1186,6 +1188,35 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 node.SetAttribute(self.logic.DOSE_INPUT_ATTRIBUTE, "True")
             elif not is_input and node.GetAttribute(self.logic.DOSE_INPUT_ATTRIBUTE):
                 node.RemoveAttribute(self.logic.DOSE_INPUT_ATTRIBUTE)
+
+    def _getBoost(self, course):
+        """Boost dose and fractions of a course for the calculation, or (None, 0) if its boost box is not checked.
+        A checked boost is never left out silently: if something is missing the calculation stops."""
+        if course == "RT1":
+            checkbox, selector, spinbox, base_selector = (self.boost_a_checkbox, self.moving_boost_dose_selector,
+                                                          self.fractions_boost_a_spinbox, self.moving_dose_selector)
+        else:
+            checkbox, selector, spinbox, base_selector = (self.boost_b_checkbox, self.fixed_boost_dose_selector,
+                                                          self.fractions_boost_b_spinbox, self.fixed_dose_selector)
+        if not checkbox.isChecked():
+            return None, 0
+        boost_node = selector.currentNode()
+        if boost_node is None:
+            raise ValueError(f"The {course} boost is checked but no boost dose is selected in Panel 1.")
+        if self._isAssignedAsCt(boost_node):
+            raise ValueError(f"A CT is selected as the {course} boost dose. Check Panel 1.")
+        if boost_node == base_selector.currentNode():
+            raise ValueError(f"The {course} base dose and boost dose are the same volume. Check Panel 1.")
+        if spinbox.value <= 0:
+            raise ValueError(f"The {course} boost has 0 fractions. Enter the boost fractions in Panel 1, "
+                             "or uncheck the boost if it must not be added.")
+        # RT1 is moved by the registration, so its boost must have been moved with it
+        if course == "RT1" and self.dose_a_selector.currentNode() != self.moving_dose_selector.currentNode():
+            if self._hidden_boost_a_node is None or self._registered_boost_a_node != boost_node:
+                raise ValueError("The RT1 boost was added or changed after the registration. "
+                                 "Run the registration again to align it.")
+            boost_node = self._hidden_boost_a_node
+        return boost_node, spinbox.value
 
     def _isAssignedAsCt(self, node):
         return node is not None and node in (self.moving_ct_selector.currentNode(), self.fixed_ct_selector.currentNode())
@@ -1543,14 +1574,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             fx_a = self.fractions_a_spinbox.value
             fx_b = self.fractions_b_spinbox.value
 
-            # NUEVO: Extracción silenciosa de los Boosts desde la memoria interna
-            boost_a_node = getattr(self, '_hidden_boost_a_node', None)
-            fx_boost_a = self.fractions_boost_a_spinbox.value if hasattr(self, 'fractions_boost_a_spinbox') else 0
-
-            boost_b_node = getattr(self, '_hidden_boost_b_node', None)
-            if self._isAssignedAsCt(boost_a_node) or self._isAssignedAsCt(boost_b_node):
-                raise ValueError("A CT is selected as boost dose. Check the boost doses in Panel 1.")
-            fx_boost_b = self.fractions_boost_b_spinbox.value if hasattr(self, 'fractions_boost_b_spinbox') else 0
+            boost_a_node, fx_boost_a = self._getBoost("RT1")
+            boost_b_node, fx_boost_b = self._getBoost("RT2")
 
             custom_name = ""
             if hasattr(self, 'output_name_input'):
@@ -1817,13 +1842,9 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self.dose_a_selector.setCurrentNode(aligned_dose_node)
             self.dose_b_selector.setCurrentNode(fixed_dose)
 
-            # NUEVO: Guardamos los nodos de boost remuestreados en la memoria interna (Invisibles en UI)
+            # Resampled RT1 boost (not shown in the UI) and the boost it was made from
             self._hidden_boost_a_node = aligned_boost_node
-
-            self._hidden_boost_b_node = None
-            if hasattr(self, 'fixed_boost_dose_selector') and hasattr(self, 'boost_b_checkbox'):
-                if self.boost_b_checkbox.isChecked():
-                    self._hidden_boost_b_node = self.fixed_boost_dose_selector.currentNode()
+            self._registered_boost_a_node = boost_rt1_node
 
             # Restaurar la estructura que el usuario estaba visualizando
             if estructura_visualizacion_activa:
@@ -3844,6 +3865,8 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
                 raise ValueError(f"The volume selected for {label} is not a dose: {node.GetName()}")
         if fx_a <= 0 or fx_b <= 0:
             raise ValueError("The number of fractions must be greater than zero.")
+        if (boost_a_node and fx_boost_a <= 0) or (boost_b_node and fx_boost_b <= 0):
+            raise ValueError("The number of boost fractions must be greater than zero.")
         if not bio_config:
             raise ValueError("Biological configuration is empty. Please generate the table in Panel 3.1.")
 
