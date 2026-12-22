@@ -280,7 +280,7 @@ Check the number of delivered/planned fractions for both the Base and Boost plan
 **5. Panel 4: EQD2 Metrics, DVH, Export Dicom and PDF Report**
 
 - **Metrics Table:** Adjust the *DMax Volume Constraint* (e.g., 0.03 cc) and click **Calculate Metrics EQD2** to extract precise DMax and DMean values for all configured structures.
-- **DVH:** Click **Show DVH** to plot interactive Dose-Volume Histograms (toggle between relative % and absolute cc). Use **Clinical Zoom** / **Full Dose Range** and the *DVH Legend* option to adjust the view.
+- **DVH:** Click **Show DVH** to plot interactive Dose-Volume Histograms (toggle between relative % and absolute cc). As with the contours, RT1 (previous) curves are dashed and RT2 (current) curves are solid. Use **Clinical Zoom** / **Full Dose Range** and the *DVH Legend* option to adjust the view.
 - **Export:** 
   - **Export EQD2 to DICOM:** Packages the accumulated dose into a standard RTDOSE file (with a shadow RTPLAN) for direct TPS import.
   - **Export Clinical Report (PDF):** Generates a print-ready document containing patient metadata, elapsed time, biological configuration, and metric results for legal traceability.
