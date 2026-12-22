@@ -252,9 +252,9 @@ Once the image registration and dose resampling are complete, it is time to defi
 Visualizing the Target Structures:
 Navigate to Module 3 (Structures Visualization). You can choose to use either the Previous or the Current Structure Set (RTSTRUCT) from the dropdown menu. Expand the list and toggle the "eye" icon (visibility) ON only for the specific structures you wish to include in the dosimetric analysis (e.g., PTVs and critical OARs). The algorithm will solely process the structures that are visible in the scene.
 
-Three buttons show or hide the previous set (RT1), the current set (RT2) or all the structures. Each button displays the action it will perform: if any structure of the set is visible it hides them, otherwise it shows them all.
+Three buttons show or hide all the structures, the previous set (RT1) or the current set (RT2). Each button displays the action it will perform: if any structure of the set is visible it hides them, otherwise it shows them all.
 
-In the slice views, **RT1 (Previous) structures are drawn with dashed contours** and RT2 (Current) structures with solid contours, so the same organ can be told apart in both treatments even with the same color.
+In the slice views, **RT1 (Previous) structures are drawn with dashed contours** and RT2 (Current) structures with solid contours, both without fill, so the same organ can be told apart in both treatments even with the same color.
 
 Click **Generate / Update Biological Roles Table**.
 For every visible structure, you must configure:

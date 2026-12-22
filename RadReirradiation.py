@@ -1820,13 +1820,9 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     self._applyPreviousStructuresStyle(node)
                     slicer.util.showStatusMessage("Showing Previous Structures (Outline)")
                 else:
-                    # Opción B: No tiene transformación (Es RS CURRENT fija)
-                    # Le damos el aspecto clínico estándar de Slicer (relleno transparente)
-                    display_node.SetVisibility2DFill(True)
-                    display_node.SetOpacity2DFill(0.3)
-                    display_node.SetOpacity2DOutline(1.0)
-                    display_node.SetSliceIntersectionThickness(1)
-                    slicer.util.showStatusMessage("Showing Base Fixed Structures (Filled)")
+                    # RT2: solid contours without fill
+                    self._applyCurrentStructuresStyle(node)
+                    slicer.util.showStatusMessage("Showing Current Structures (Solid contours)")
 
         else:
             # Si se selecciona "None", vaciamos la tabla
@@ -1840,7 +1836,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 display_node.SetVisibility(True)
                 display_node.SetAllSegmentsVisibility(visible)
 
-    _STRUCTURE_GROUPS = {"RT1": "RT1 (Previous)", "RT2": "RT2 (Current)", "ALL": "All Structures"}
+    _STRUCTURE_GROUPS = {"ALL": "All Structures", "RT1": "RT1 (Previous)", "RT2": "RT2 (Current)"}
 
     def _structureGroupNodes(self, key):
         if key == "ALL":
@@ -1895,13 +1891,24 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         return node if node and node != self.fixed_rtstruct_selector.currentNode() else None
 
     def _applyPreviousStructuresStyle(self, node):
-        """Hollow, thick contours that tell RT1 structures apart from RT2 ones."""
+        """Hollow contours that tell RT1 structures apart from RT2 ones."""
+        display_node = node.GetDisplayNode()
+        if display_node:
+            dashed = self._dashed_contours.isActive(node)
+            display_node.SetVisibility2DFill(False)
+            # The dashed contours replace the solid outline of Slicer
+            display_node.SetVisibility2DOutline(not dashed)
+            # Without dashes, a thicker line is what tells RT1 apart
+            display_node.SetSliceIntersectionThickness(2 if dashed else 4)
+
+    def _applyCurrentStructuresStyle(self, node):
+        """Solid contours without fill for RT2."""
         display_node = node.GetDisplayNode()
         if display_node:
             display_node.SetVisibility2DFill(False)
-            # The dashed contours replace the solid outline of Slicer
-            display_node.SetVisibility2DOutline(not self._dashed_contours.isActive(node))
-            display_node.SetSliceIntersectionThickness(3)
+            display_node.SetVisibility2DOutline(True)
+            display_node.SetOpacity2DOutline(1.0)
+            display_node.SetSliceIntersectionThickness(2)
 
     def _updatePreviousContours(self):
         if not hasattr(self, '_dashed_contours'):
@@ -1910,6 +1917,9 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._dashed_contours.setNode(node)
         if node:
             self._applyPreviousStructuresStyle(node)
+        current = self.fixed_rtstruct_selector.currentNode()
+        if current:
+            self._applyCurrentStructuresStyle(current)
 
     def _attachPreviousStructuresToManualAlignment(self):
         """Moves the RT1 structures together with the RT1 CT during pre-alignment.
@@ -4363,6 +4373,9 @@ class _DashedContours(VTKObservationMixin):
 
     def _fail(self, error):
         logging.error(f"Dashed contours are not available, using solid contours: {error}")
+        if self.node is not None and self.node.GetDisplayNode():
+            # Without dashes, a thicker line is what tells RT1 apart
+            self.node.GetDisplayNode().SetSliceIntersectionThickness(4)
         self._deactivate()
 
     # --- Events ---
