@@ -246,6 +246,8 @@ After the registration is complete, it is highly recommended to perform a visual
 <img width="1886" height="873" alt="registration succesfull" src="https://github.com/user-attachments/assets/efbce12f-1568-4fa5-a7a7-97b9d5ff63ac" />
 
 
+**Dose safety checks:** *RD Previous (Resampled)* and *RD Planned (Current)* only list doses and stay empty until the registration assigns them. The EQD2 calculation stops if a volume is not a dose, if RT1 and RT2 use the same volume, or if both dose grids are not at the same position.
+
 **4. Panel 3: Structures Visualization, Biological Configuration and EQD2 Calculations**
 
 Once the image registration and dose resampling are complete, it is time to define the specific structures you want to evaluate for the re-irradiation summation.

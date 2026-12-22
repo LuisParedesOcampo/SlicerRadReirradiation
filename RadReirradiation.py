@@ -391,24 +391,28 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         self.dose_a_selector = slicer.qMRMLNodeComboBox()
         self.dose_a_selector.nodeTypes = ["vtkMRMLScalarVolumeNode"]
-        self.dose_a_selector.selectNodeUponCreation = True
+        self.dose_a_selector.selectNodeUponCreation = False
         self.dose_a_selector.addEnabled = False
         self.dose_a_selector.removeEnabled = False
-        self.dose_a_selector.noneEnabled = False
+        self.dose_a_selector.noneEnabled = True
         self.dose_a_selector.showHidden = False
         self.dose_a_selector.showChildNodeTypes = True
+        # Only doses are listed, and nothing is selected until the registration (or the user) assigns them
+        self.dose_a_selector.addAttribute("vtkMRMLScalarVolumeNode", self.logic.DOSE_INPUT_ATTRIBUTE, "True")
         self.dose_a_selector.setMRMLScene(slicer.mrmlScene)
         self.dose_a_selector.setToolTip("Verify the dose matrix for the Previous Radiation Course (Resampled).")
         resampled_layout.addRow("RD Previous (Resampled): ", self.dose_a_selector)
 
         self.dose_b_selector = slicer.qMRMLNodeComboBox()
         self.dose_b_selector.nodeTypes = ["vtkMRMLScalarVolumeNode"]
-        self.dose_b_selector.selectNodeUponCreation = True
+        self.dose_b_selector.selectNodeUponCreation = False
         self.dose_b_selector.addEnabled = False
         self.dose_b_selector.removeEnabled = False
-        self.dose_b_selector.noneEnabled = False
+        self.dose_b_selector.noneEnabled = True
         self.dose_b_selector.showHidden = False
         self.dose_b_selector.showChildNodeTypes = True
+        # Only doses are listed, and nothing is selected until the registration (or the user) assigns them
+        self.dose_b_selector.addAttribute("vtkMRMLScalarVolumeNode", self.logic.DOSE_INPUT_ATTRIBUTE, "True")
         self.dose_b_selector.setMRMLScene(slicer.mrmlScene)
         self.dose_b_selector.setToolTip("Verify the dose matrix for the Current Planned Course.")
         resampled_layout.addRow("RD Planned (Current): ", self.dose_b_selector)
@@ -764,6 +768,10 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self.fixed_dose_selector.connect('currentNodeChanged(vtkMRMLNode*)',
                                              lambda node: self.attemptSilentFractionExtraction(node,
                                                                                                self.fractions_b_spinbox))
+
+        for selector in (self.moving_dose_selector, self.fixed_dose_selector):
+            selector.connect('currentNodeChanged(vtkMRMLNode*)', self._updateDoseInputs)
+        self._updateDoseInputs()
 
         # Manual-match: the study dates in the titles (used by the PDF report) follow the selection
         for selector in (self.moving_ct_selector, self.moving_dose_selector,
@@ -1158,8 +1166,29 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     @staticmethod
     def _isDoseVolume(node):
-        return ("DOSE" in node.GetName().upper() or bool(node.GetAttribute("DicomRtImport.DoseVolume"))
-                or node.GetAttribute("DICOM.Modality") == "RTDOSE")
+        if node.GetAttribute("DicomRtImport.DoseVolume") or node.GetAttribute("DICOM.Modality") == "RTDOSE":
+            return True
+        # The DICOM modality wins over the name: a "Low Dose CT" is not a dose
+        shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
+        item_id = shNode.GetItemByDataNode(node)
+        modality = shNode.GetItemAttribute(item_id, "DICOM.Modality") if item_id else ""
+        if modality:
+            return modality == "RTDOSE"
+        return "DOSE" in node.GetName().upper()
+
+    def _updateDoseInputs(self, *args):
+        """Marks the volumes that can be used as dose in the calculation: the ones recognized as doses and the ones
+        that the user assigned as dose in Panel 1 (e.g. data without DICOM information)."""
+        assigned = [self.moving_dose_selector.currentNode(), self.fixed_dose_selector.currentNode()]
+        for node in slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode"):
+            is_input = node in assigned or self._isDoseVolume(node)
+            if is_input and not node.GetAttribute(self.logic.DOSE_INPUT_ATTRIBUTE):
+                node.SetAttribute(self.logic.DOSE_INPUT_ATTRIBUTE, "True")
+            elif not is_input and node.GetAttribute(self.logic.DOSE_INPUT_ATTRIBUTE):
+                node.RemoveAttribute(self.logic.DOSE_INPUT_ATTRIBUTE)
+
+    def _isAssignedAsCt(self, node):
+        return node is not None and node in (self.moving_ct_selector.currentNode(), self.fixed_ct_selector.currentNode())
 
     def onManualLoadClicked(self, *args):
         """Backup loading method: the user assigns by hand any data that is already in the scene."""
@@ -1509,6 +1538,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             # ==========================================================
             dose_a_node = self.dose_a_selector.currentNode()
             dose_b_node = self.dose_b_selector.currentNode()
+            if self._isAssignedAsCt(dose_a_node) or self._isAssignedAsCt(dose_b_node):
+                raise ValueError("A CT is selected as dose. Check the doses in Panel 2.")
             fx_a = self.fractions_a_spinbox.value
             fx_b = self.fractions_b_spinbox.value
 
@@ -1517,6 +1548,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             fx_boost_a = self.fractions_boost_a_spinbox.value if hasattr(self, 'fractions_boost_a_spinbox') else 0
 
             boost_b_node = getattr(self, '_hidden_boost_b_node', None)
+            if self._isAssignedAsCt(boost_a_node) or self._isAssignedAsCt(boost_b_node):
+                raise ValueError("A CT is selected as boost dose. Check the boost doses in Panel 1.")
             fx_boost_b = self.fractions_boost_b_spinbox.value if hasattr(self, 'fractions_boost_b_spinbox') else 0
 
             custom_name = ""
@@ -1700,6 +1733,11 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                                      windowTitle="Data is missing")
             return
 
+        if any(self._isAssignedAsCt(dose) for dose in (moving_dose, fixed_dose, boost_rt1_node)):
+            slicer.util.errorDisplay("The same volume is assigned as CT and as dose. Check the selection in Panel 1.",
+                                     windowTitle="Check the Doses")
+            return
+
         # =======================================================
         # BARRERA DE SEGURIDAD INTERLOCK (Anti-Error Humano)
         # =======================================================
@@ -1775,6 +1813,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             # =======================================================
             # 3. MAGIA UX: Asignación al Paso 2 (Panel Resampled)
             # =======================================================
+            self._updateDoseInputs()  # The selectors only accept volumes marked as dose
             self.dose_a_selector.setCurrentNode(aligned_dose_node)
             self.dose_b_selector.setCurrentNode(fixed_dose)
 
@@ -3704,6 +3743,26 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
                 return node, segment_id
         return None, None
 
+    # Marks the volumes that can be used as dose in the calculation
+    DOSE_INPUT_ATTRIBUTE = "RadReirradiationDoseInput"
+
+    @staticmethod
+    def haveSameGeometry(node_a, node_b, tolerance_mm=0.1):
+        """True if every voxel of both volumes is at the same position (compares the corners of the grid)."""
+        import numpy as np
+        dimensions = node_a.GetImageData().GetDimensions()
+        if dimensions != node_b.GetImageData().GetDimensions():
+            return False
+        corners = np.array([[i, j, k, 1.0] for i in (0, dimensions[0] - 1) for j in (0, dimensions[1] - 1)
+                            for k in (0, dimensions[2] - 1)])
+        positions = []
+        for node in (node_a, node_b):
+            matrix = vtk.vtkMatrix4x4()
+            node.GetIJKToRASMatrix(matrix)
+            ijk_to_ras = np.array([[matrix.GetElement(r, c) for c in range(4)] for r in range(4)])
+            positions.append(corners @ ijk_to_ras.T)
+        return bool(np.abs(positions[0] - positions[1]).max() <= tolerance_mm)
+
     def procesarDosis(self, dose_a_node, dose_b_node, fx_a, fx_b, bio_config, custom_name="", boost_a_node=None,
                       fx_boost_a=0, boost_b_node=None, fx_boost_b=0):
         import numpy as np
@@ -3712,7 +3771,13 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
 
         # --- PASO A: Validaciones Clínicas ---
         if not dose_a_node or not dose_b_node:
-            raise ValueError("Please select both dose matrices (RT1 y RT2).")
+            raise ValueError("Please select both dose matrices (RT1 and RT2) in Panel 2.\n"
+                             "They are assigned automatically after the registration.")
+        if dose_a_node == dose_b_node:
+            raise ValueError("RT1 and RT2 are using the same dose volume. Check the doses in Panel 2.")
+        for label, node in (("RT1", dose_a_node), ("RT2", dose_b_node)):
+            if not node.GetAttribute(self.DOSE_INPUT_ATTRIBUTE):
+                raise ValueError(f"The volume selected for {label} is not a dose: {node.GetName()}")
         if fx_a <= 0 or fx_b <= 0:
             raise ValueError("The number of fractions must be greater than zero.")
         if not bio_config:
@@ -3725,6 +3790,10 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
         if array_a.shape != array_b.shape:
             raise ValueError(
                 f"The Matrix dimensions do not match.\nDose RT1: {array_a.shape}\nDose RT2: {array_b.shape}\nYou must register and resample the images beforehand.")
+        if not self.haveSameGeometry(dose_a_node, dose_b_node):
+            # The sum is done voxel by voxel: with different grids it would add doses of different points
+            raise ValueError("The dose grids of RT1 and RT2 have the same size but not the same position or spacing.\n"
+                             "You must register and resample the images beforehand.")
 
         # ==========================================================
         # Capturar el fondo actual (El CT) antes de que Slicer lo cambie
