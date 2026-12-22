@@ -2332,6 +2332,9 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     curvas_a_dibujar.append({
                         'name': segment_name,
                         'color': color,
+                        # Same convention as the contours: RT1 dashed, RT2 solid
+                        'previous': (segmentation_node == self._previousStructures()
+                                     or segment_name.endswith("_PREV")),
                         'sorted': sorted_values,
                         'total': total_voxels,
                         'max': max_dose,
@@ -2428,6 +2431,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             seriesNode.SetMarkerStyle(slicer.vtkMRMLPlotSeriesNode.MarkerStyleNone)
             seriesNode.SetColor(curva['color'][0], curva['color'][1], curva['color'][2])
             seriesNode.SetLineWidth(2)
+            seriesNode.SetLineStyle(slicer.vtkMRMLPlotSeriesNode.LineStyleDash if curva['previous']
+                                    else slicer.vtkMRMLPlotSeriesNode.LineStyleSolid)
 
             plotChartNode.AddAndObservePlotSeriesNodeID(seriesNode.GetID())
 
