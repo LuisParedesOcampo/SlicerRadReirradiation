@@ -1769,6 +1769,15 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                                      windowTitle="Check the Doses")
             return
 
+        # The dose is only moved by the manual transform if the CT is on it. Otherwise (e.g. after an automatic
+        # registration) it would be resampled without any alignment.
+        manual_id = self.manual_transform_node.GetID() if self.manual_transform_node else None
+        if use_manual_only and moving_ct.GetTransformNodeID() != manual_id:
+            slicer.util.errorDisplay("The Previous CT is not in manual alignment, so its dose would not be aligned.\n\n"
+                                     "Click Auto-Center CTs, adjust the position and apply the manual alignment again.",
+                                     windowTitle="Manual Alignment Required")
+            return
+
         # =======================================================
         # BARRERA DE SEGURIDAD INTERLOCK (Anti-Error Humano)
         # =======================================================
