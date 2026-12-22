@@ -441,25 +441,19 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         structuresFormLayout.addRow("Select Structures set: ", self.rtstruct_selector)
 
-        # --- VISIBILITY BUTTONS: one row per structure set and one for both ---
-        visibilityLayout = qt.QGridLayout()
-        self.visibility_buttons = []
-        for row, (label, name, handler) in enumerate((
-                ("RT1 (Previous):", "RT1", self.onSetPreviousStructuresVisible),
-                ("RT2 (Current):", "RT2", self.onSetCurrentStructuresVisible),
-                ("Both sets:", "All", self.onSetAllStructuresVisible))):
-            visibilityLayout.addWidget(qt.QLabel(label), row, 0)
-            for column, (action, color, visible) in enumerate((("Show", "#27ae60", True), ("Hide", "#34495e", False))):
-                button = qt.QPushButton(f"{action} {name} Structures")
-                button.setStyleSheet(f"background-color: {color}; color: white; padding: 5px;")
-                button.setToolTip("Only visible structures are included in the roles table, the metrics and the DVH.")
-                button.connect('clicked(bool)',
-                               lambda checked=False, handler=handler, visible=visible: handler(visible))
-                visibilityLayout.addWidget(button, row, column + 1)
-                self.visibility_buttons.append(button)
-        visibilityLayout.setColumnStretch(1, 1)
-        visibilityLayout.setColumnStretch(2, 1)
+        # --- VISIBILITY BUTTONS: each one shows or hides its structures, depending on what is visible now ---
+        visibilityLayout = qt.QHBoxLayout()
+        self.visibility_buttons = {}
+        for key in self._STRUCTURE_GROUPS:
+            button = qt.QPushButton()
+            button.setToolTip("Only visible structures are included in the roles table, the metrics and the DVH.")
+            button.connect('clicked(bool)', lambda checked=False, key=key: self.onToggleStructures(key))
+            visibilityLayout.addWidget(button)
+            self.visibility_buttons[key] = button
         structuresFormLayout.addRow(visibilityLayout)
+        structuresFormLayout.addRow(qt.QLabel("Slice views: RT1 (Previous) = dashed contours, RT2 (Current) = solid contours"))
+        self._observed_display_nodes = []
+        self._dashed_contours = _DashedContours()
 
         # 2. Inyectar la Tabla Nativa de Segmentos de Slicer
         self.segments_table = slicer.qMRMLSegmentsTableView()
@@ -779,6 +773,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # Empuja todo hacia arriba para que quede ordenado
         self.layout.addStretch(1)
 
+        self._updateVisibilityButtons()
+
         # Guardamos el estado inicial de la interfaz para poder restaurarlo en un análisis nuevo
         self._ui_defaults = self._captureUiDefaults()
 
@@ -786,7 +782,11 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndCloseEvent, self.onSceneEndClose)
 
     def cleanup(self):
+        self._dashed_contours.cleanup()
         self.removeObservers()
+
+    def enter(self):
+        self._updateVisibilityButtons()
 
     # ====================================================================================================================
     # NUEVO ANÁLISIS: LIMPIEZA DE ESCENA, MEMORIA E INTERFAZ
@@ -883,6 +883,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             pass
 
     def onSceneEndClose(self, caller=None, event=None):
+        self._dashed_contours.setNode(None)
         self.resetAnalysisUI()
 
     def onNewAnalysisClicked(self):
@@ -1664,6 +1665,9 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         if moving_node and moving_node.currentNode():
             moving_node.currentNode().SetAttribute("RadReirradiationUse", "True")
 
+        self._updatePreviousContours()
+        self._updateVisibilityButtons()
+
     def onRegisterButton(self):
 
         fixed_ct = self.fixed_ct_selector.currentNode()
@@ -1750,9 +1754,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 if display_node:
                     display_node.SetVisibility(True)
                     display_node.SetVisibility2D(True)
-                    display_node.SetVisibility2DFill(False)
-                    display_node.SetVisibility2DOutline(True)
-                    display_node.SetSliceIntersectionThickness(3)
+                    self._applyPreviousStructuresStyle(moving_rtstruct)
 
                 # C. MAGIA PARA EL DVH: Renombrar los segmentos internos
                 segmentation = moving_rtstruct.GetSegmentation()
@@ -1813,12 +1815,9 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 # =======================================================
                 # 3. MAGIA LÓGICA: ¿Es la estructura fija o la móvil?
                 # =======================================================
-                if node.GetTransformNodeID():
-                    # Opción A: Tiene transformación (Es RS PREVIOUS registrada)
-                    # La hacemos hueca y con bordes gruesos
-                    display_node.SetVisibility2DFill(False)
-                    display_node.SetVisibility2DOutline(True)
-                    display_node.SetSliceIntersectionThickness(3)
+                if node.GetTransformNodeID() or node == self._previousStructures():
+                    # RT1: hollow contours, dashed when possible
+                    self._applyPreviousStructuresStyle(node)
                     slicer.util.showStatusMessage("Showing Previous Structures (Outline)")
                 else:
                     # Opción B: No tiene transformación (Es RS CURRENT fija)
@@ -1841,32 +1840,76 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 display_node.SetVisibility(True)
                 display_node.SetAllSegmentsVisibility(visible)
 
-    def onSetAllStructuresVisible(self, visible):
-        self._setStructuresVisible(slicer.util.getNodesByClass("vtkMRMLSegmentationNode"), visible)
-        slicer.util.showStatusMessage(f"All structures are now {'visible' if visible else 'hidden'}")
+    _STRUCTURE_GROUPS = {"RT1": "RT1 (Previous)", "RT2": "RT2 (Current)", "ALL": "All Structures"}
 
-    def onSetPreviousStructuresVisible(self, visible):
-        self._setStructureSetVisible(self.moving_rtstruct_selector.currentNode(), "RT1 (Previous)", visible)
+    def _structureGroupNodes(self, key):
+        if key == "ALL":
+            return list(slicer.util.getNodesByClass("vtkMRMLSegmentationNode"))
+        node = (self.moving_rtstruct_selector if key == "RT1" else self.fixed_rtstruct_selector).currentNode()
+        return [node] if node else []
 
-    def onSetCurrentStructuresVisible(self, visible):
-        self._setStructureSetVisible(self.fixed_rtstruct_selector.currentNode(), "RT2 (Current)", visible)
+    @staticmethod
+    def _anyStructureVisible(segmentation_nodes):
+        for node in segmentation_nodes:
+            display_node = node.GetDisplayNode()
+            if display_node and display_node.GetVisibility():
+                segmentation = node.GetSegmentation()
+                if any(display_node.GetSegmentVisibility(segmentation.GetNthSegmentID(i))
+                       for i in range(segmentation.GetNumberOfSegments())):
+                    return True
+        return False
 
-    def _setStructureSetVisible(self, node, label, visible):
-        if not node:
-            slicer.util.warningDisplay(f"No structure set is assigned to {label} in Panel 1.",
-                                       windowTitle="Structures Visualization")
+    def onToggleStructures(self, key):
+        """Hides the structures of the group if any of them is visible; otherwise shows them all."""
+        nodes = self._structureGroupNodes(key)
+        visible = not self._anyStructureVisible(nodes)
+        self._setStructuresVisible(nodes, visible)
+        self._updateVisibilityButtons()
+        slicer.util.showStatusMessage(f"{self._STRUCTURE_GROUPS[key]}: {'visible' if visible else 'hidden'}")
+
+    def _updateVisibilityButtons(self, caller=None, event=None):
+        """Each button shows the action it will do. The eye icons of the table also change the state."""
+        if not hasattr(self, 'visibility_buttons'):
             return
-        self._setStructuresVisible([node], visible)
-        slicer.util.showStatusMessage(f"{label} structures are now {'visible' if visible else 'hidden'}")
+        display_nodes = [n.GetDisplayNode() for n in self._structureGroupNodes("ALL") if n.GetDisplayNode()]
+        if display_nodes != self._observed_display_nodes:
+            for display_node in self._observed_display_nodes:
+                self.removeObserver(display_node, vtk.vtkCommand.ModifiedEvent, self._updateVisibilityButtons)
+            for display_node in display_nodes:
+                self.addObserver(display_node, vtk.vtkCommand.ModifiedEvent, self._updateVisibilityButtons)
+            self._observed_display_nodes = display_nodes
+        for key, button in self.visibility_buttons.items():
+            nodes = self._structureGroupNodes(key)
+            hide = self._anyStructureVisible(nodes)
+            button.setText(f"{'Hide' if hide else 'Show'} {self._STRUCTURE_GROUPS[key]}")
+            color = "#bdc3c7" if not nodes else ("#34495e" if hide else "#27ae60")
+            button.setStyleSheet(f"background-color: {color}; color: white; padding: 5px;")
+            button.setEnabled(bool(nodes))
 
     def _isFastLoaded(self, segmentation_node):
         return bool(segmentation_node.GetAttribute(self.logic.STRUCT_UID_ATTRIBUTE))
 
-    def _applyPreviousStructuresStyle(self, display_node):
+    def _previousStructures(self):
+        """RT1 structure set, or None if it is missing or also assigned to RT2."""
+        node = self.moving_rtstruct_selector.currentNode()
+        return node if node and node != self.fixed_rtstruct_selector.currentNode() else None
+
+    def _applyPreviousStructuresStyle(self, node):
         """Hollow, thick contours that tell RT1 structures apart from RT2 ones."""
-        display_node.SetVisibility2DFill(False)
-        display_node.SetVisibility2DOutline(True)
-        display_node.SetSliceIntersectionThickness(3)
+        display_node = node.GetDisplayNode()
+        if display_node:
+            display_node.SetVisibility2DFill(False)
+            # The dashed contours replace the solid outline of Slicer
+            display_node.SetVisibility2DOutline(not self._dashed_contours.isActive(node))
+            display_node.SetSliceIntersectionThickness(3)
+
+    def _updatePreviousContours(self):
+        if not hasattr(self, '_dashed_contours'):
+            return  # The interface is still being built
+        node = self._previousStructures()
+        self._dashed_contours.setNode(node)
+        if node:
+            self._applyPreviousStructuresStyle(node)
 
     def _attachPreviousStructuresToManualAlignment(self):
         """Moves the RT1 structures together with the RT1 CT during pre-alignment.
@@ -1876,8 +1919,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 or node.GetName().endswith("_REGISTERED")):
             return
         node.SetAndObserveTransformNodeID(self.manual_transform_node.GetID())
-        if node.GetDisplayNode():
-            self._applyPreviousStructuresStyle(node.GetDisplayNode())
+        self._applyPreviousStructuresStyle(node)
 
     def autoSelectLatestRTStruct(self):
         """
@@ -4244,6 +4286,302 @@ class _AddStructuresDialog(_BaseDialog):
     def _onAccept(self, *args):
         self.selection = [checklist.selectedNumbers() for checklist in self.checklists]
         self.dialog.accept()
+
+
+class _DashedContours(VTKObservationMixin):
+    """Draws the structures of one segmentation as dashed contours in the slice views.
+
+    Slicer can only draw solid segment outlines, so the closed surfaces are cut here with each slice plane.
+    The segmentation itself is never modified. If anything fails, the solid outline of Slicer is restored,
+    so that the contours never disappear."""
+
+    DASH_PIXELS = 9.0
+    GAP_PIXELS = 6.0
+
+    def __init__(self):
+        VTKObservationMixin.__init__(self)
+        self.node = None
+        self._views = {}  # slice view name -> dict(slice_node, view, renderer, actor, mapper)
+        self._surfaces = {}  # segment ID -> (cache key, surface, bounds)
+        self._timer = qt.QTimer()
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(0)
+        self._timer.connect('timeout()', self._updateAllViews)
+        self._layout_connected = False
+
+    # --- Activation ---
+    def isActive(self, node):
+        return node is not None and node == self.node
+
+    def setNode(self, node):
+        if node == self.node:
+            return
+        self._deactivate()
+        if node is None or not self._isSupported(node):
+            return
+        try:
+            self.node = node
+            self._createViews()
+            segmentation_events = slicer.vtkSegmentation
+            for event in (slicer.vtkMRMLTransformableNode.TransformModifiedEvent, segmentation_events.SegmentAdded,
+                          segmentation_events.SegmentRemoved, segmentation_events.SegmentModified):
+                self.addObserver(node, event, self._scheduleUpdate)
+            self.addObserver(node.GetDisplayNode(), vtk.vtkCommand.ModifiedEvent, self._scheduleUpdate)
+            # A saved scene must show the contours even without this module
+            self.addObserver(slicer.mrmlScene, slicer.mrmlScene.StartSaveEvent, self._onStartSave)
+            self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndSaveEvent, self._onEndSave)
+            if not self._layout_connected:
+                slicer.app.layoutManager().connect('layoutChanged(int)', self._onLayoutChanged)
+                self._layout_connected = True
+            node.GetDisplayNode().SetVisibility2DOutline(False)
+            self._updateAllViews()
+        except Exception as e:
+            self._fail(e)
+
+    def cleanup(self):
+        self._deactivate()
+        self._timer.stop()
+        if self._layout_connected:
+            slicer.app.layoutManager().disconnect('layoutChanged(int)', self._onLayoutChanged)
+            self._layout_connected = False
+
+    @staticmethod
+    def _surfaceName():
+        return slicer.vtkSegmentationConverter.GetSegmentationClosedSurfaceRepresentationName()
+
+    def _isSupported(self, node):
+        """SlicerRT skips the closed surfaces of extremely large structure sets."""
+        return bool(node.GetDisplayNode()) and node.GetSegmentation().ContainsRepresentation(self._surfaceName())
+
+    def _deactivate(self):
+        node, self.node = self.node, None
+        self._removeViews()
+        self.removeObservers()
+        self._surfaces = {}
+        if node is not None and node.GetDisplayNode():
+            node.GetDisplayNode().SetVisibility2DOutline(True)
+
+    def _fail(self, error):
+        logging.error(f"Dashed contours are not available, using solid contours: {error}")
+        self._deactivate()
+
+    # --- Events ---
+    def _scheduleUpdate(self, caller=None, event=None):
+        self._timer.start()
+
+    def _onLayoutChanged(self, *args):
+        if self.node is None:
+            return
+        try:
+            self._removeViews()
+            self._createViews()
+        except Exception as e:
+            self._fail(e)
+            return
+        self._scheduleUpdate()
+
+    def _onStartSave(self, caller=None, event=None):
+        if self.node is not None and self.node.GetDisplayNode():
+            self.node.GetDisplayNode().SetVisibility2DOutline(True)
+
+    def _onEndSave(self, caller=None, event=None):
+        if self.node is not None and self.node.GetDisplayNode():
+            self.node.GetDisplayNode().SetVisibility2DOutline(False)
+
+    # --- Slice views ---
+    def _createViews(self):
+        layout_manager = slicer.app.layoutManager()
+        for name in layout_manager.sliceViewNames():
+            slice_widget = layout_manager.sliceWidget(name)
+            mapper = vtk.vtkPolyDataMapper2D()
+            mapper.SetScalarModeToUseCellData()
+            mapper.SetInputData(vtk.vtkPolyData())
+            actor = vtk.vtkActor2D()
+            actor.SetMapper(mapper)
+            view = slice_widget.sliceView()
+            renderer = view.renderWindow().GetRenderers().GetFirstRenderer()
+            renderer.AddViewProp(actor)
+            slice_node = slice_widget.sliceLogic().GetSliceNode()
+            self._views[name] = {"slice_node": slice_node, "view": view, "renderer": renderer,
+                                 "actor": actor, "mapper": mapper}
+            self.addObserver(slice_node, vtk.vtkCommand.ModifiedEvent, self._onSliceModified)
+
+    def _removeViews(self):
+        for item in self._views.values():
+            self.removeObserver(item["slice_node"], vtk.vtkCommand.ModifiedEvent, self._onSliceModified)
+            item["renderer"].RemoveViewProp(item["actor"])
+            item["view"].scheduleRender()
+        self._views = {}
+
+    def _onSliceModified(self, caller, event=None):
+        try:
+            for item in list(self._views.values()):
+                if item["slice_node"] == caller:
+                    self._updateView(item)
+        except Exception as e:
+            self._fail(e)
+
+    def _updateAllViews(self):
+        if self.node is None:
+            return
+        try:
+            for item in list(self._views.values()):
+                self._updateView(item)
+                item["view"].scheduleRender()
+        except Exception as e:
+            self._fail(e)
+
+    # --- Geometry ---
+    def _nodeToWorld(self):
+        """Returns (matrix, transform): matrix for linear transforms, general transform for deformable ones."""
+        matrix = vtk.vtkMatrix4x4()
+        parent = self.node.GetParentTransformNode()
+        if parent is None:
+            return matrix, None
+        if parent.IsTransformToWorldLinear():
+            parent.GetMatrixTransformToWorld(matrix)
+            return matrix, None
+        transform = vtk.vtkGeneralTransform()
+        slicer.vtkMRMLTransformNode.GetTransformBetweenNodes(parent, None, transform)
+        return matrix, transform
+
+    def _surface(self, segment_id, segment, transform):
+        """Surface of a segment and its bounds. Deformed surfaces are cached because they are slow to compute."""
+        surface = segment.GetRepresentation(self._surfaceName())
+        if surface is None or surface.GetNumberOfPoints() == 0:
+            return None, None
+        parent = self.node.GetParentTransformNode()
+        key = (surface, surface.GetMTime(), (parent, parent.GetTransformToWorldMTime()) if transform else None)
+        cached = self._surfaces.get(segment_id)
+        if cached is None or cached[0] != key:
+            if transform:
+                warper = vtk.vtkTransformPolyDataFilter()
+                warper.SetInputData(surface)
+                warper.SetTransform(transform)
+                warper.Update()
+                surface = warper.GetOutput()
+            cached = (key, surface, surface.GetBounds())
+            self._surfaces[segment_id] = cached
+        return cached[1], cached[2]
+
+    def _updateView(self, item):
+        import numpy as np
+        from vtk.util.numpy_support import vtk_to_numpy
+        display_node = self.node.GetDisplayNode()
+        actor = item["actor"]
+        slice_node = item["slice_node"]
+        visible = bool(display_node and display_node.GetVisibility() and display_node.GetVisibility2D()
+                       and display_node.IsDisplayableInView(slice_node.GetID()))
+        actor.SetVisibility(visible)
+        if not visible:
+            return
+        actor.GetProperty().SetLineWidth(display_node.GetSliceIntersectionThickness())
+
+        # The cut is done in the coordinates of the segmentation, so linear transforms need no surface copy
+        node_to_world, transform = self._nodeToWorld()
+        world_to_node = vtk.vtkMatrix4x4()
+        vtk.vtkMatrix4x4.Invert(node_to_world, world_to_node)
+        xy_to_node = vtk.vtkMatrix4x4()
+        vtk.vtkMatrix4x4.Multiply4x4(world_to_node, slice_node.GetXYToRAS(), xy_to_node)
+        node_to_xy = vtk.vtkMatrix4x4()
+        vtk.vtkMatrix4x4.Invert(xy_to_node, node_to_xy)
+        to_node = np.array([[xy_to_node.GetElement(r, c) for c in range(4)] for r in range(4)])
+        to_xy = np.array([[node_to_xy.GetElement(r, c) for c in range(4)] for r in range(4)])
+        origin = to_node[:3, 3]
+        normal = np.cross(to_node[:3, 0], to_node[:3, 1])
+        length = np.linalg.norm(normal)
+        if length == 0:
+            return
+        normal = normal / length
+
+        starts, ends, colors = [], [], []
+        segmentation = self.node.GetSegmentation()
+        for i in range(segmentation.GetNumberOfSegments()):
+            segment_id = segmentation.GetNthSegmentID(i)
+            if not (display_node.GetSegmentVisibility(segment_id)
+                    and display_node.GetSegmentVisibility2DOutline(segment_id)):
+                continue
+            segment = segmentation.GetSegment(segment_id)
+            surface, bounds = self._surface(segment_id, segment, transform)
+            if surface is None:
+                continue
+            corners = np.array([[x, y, z] for x in bounds[0:2] for y in bounds[2:4] for z in bounds[4:6]])
+            distances = (corners - origin) @ normal
+            if distances.min() > 0 or distances.max() < 0:
+                continue
+            plane = vtk.vtkPlane()
+            plane.SetOrigin(*origin)
+            plane.SetNormal(*normal)
+            cutter = vtk.vtkCutter()
+            cutter.SetInputData(surface)
+            cutter.SetCutFunction(plane)
+            stripper = vtk.vtkStripper()
+            stripper.SetInputConnection(cutter.GetOutputPort())
+            stripper.JoinContiguousSegmentsOn()
+            stripper.SetMaximumLength(100000)
+            stripper.Update()
+            contour = stripper.GetOutput()
+            if contour.GetNumberOfPoints() == 0:
+                continue
+            points = vtk_to_numpy(contour.GetPoints().GetData()).astype(float)
+            points = (points @ to_xy[:3, :3].T + to_xy[:3, 3])[:, :2]
+            opacity = (display_node.GetSegmentOpacity2DOutline(segment_id) * display_node.GetOpacity2DOutline()
+                       * display_node.GetOpacity())
+            color = [int(round(255 * c)) for c in segment.GetColor()] + [int(round(255 * opacity))]
+            ids = vtk.vtkIdList()
+            lines = contour.GetLines()
+            lines.InitTraversal()
+            while lines.GetNextCell(ids):
+                line = points[[ids.GetId(k) for k in range(ids.GetNumberOfIds())]]
+                line_starts, line_ends = self.dashPolyline(line, self.DASH_PIXELS, self.GAP_PIXELS)
+                starts.append(line_starts)
+                ends.append(line_ends)
+                colors.append(np.tile(np.array(color, dtype=np.uint8), (len(line_starts), 1)))
+        item["mapper"].SetInputData(self._linesPolyData(starts, ends, colors))
+
+    @staticmethod
+    def dashPolyline(points, dash, gap):
+        """Splits a polyline (N x 2, pixels) into the line segments covered by the dashes."""
+        import numpy as np
+        steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
+        keep = np.concatenate([[True], steps > 1e-6])
+        points = points[keep]
+        if len(points) < 2:
+            return np.zeros((0, 2)), np.zeros((0, 2))
+        position = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))])
+        total = position[-1]
+        # A whole number of periods, so that closed contours have no irregular dash at the seam.
+        # Very small contours still get two dashes.
+        count = max(2, int(round(total / (dash + gap))))
+        period = total / count
+        dash = period * dash / (dash + gap)
+        dash_starts = np.arange(count) * period
+        breaks = np.unique(np.concatenate([position, dash_starts, dash_starts + dash]))
+        middle = (breaks[:-1] + breaks[1:]) / 2.0
+        inside = (middle % period) < dash
+        xy = np.column_stack([np.interp(breaks, position, points[:, 0]), np.interp(breaks, position, points[:, 1])])
+        return xy[:-1][inside], xy[1:][inside]
+
+    @staticmethod
+    def _linesPolyData(starts, ends, colors):
+        import numpy as np
+        from vtk.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
+        poly_data = vtk.vtkPolyData()
+        count = sum(len(s) for s in starts)
+        if count == 0:
+            return poly_data
+        xyz = np.zeros((2 * count, 3))
+        xyz[0::2, :2] = np.concatenate(starts)
+        xyz[1::2, :2] = np.concatenate(ends)
+        points = vtk.vtkPoints()
+        points.SetData(numpy_to_vtk(xyz, deep=True))
+        cells = np.column_stack([np.full(count, 2), np.arange(count) * 2, np.arange(count) * 2 + 1]).astype(np.int64)
+        lines = vtk.vtkCellArray()
+        lines.ImportLegacyFormat(numpy_to_vtkIdTypeArray(cells.ravel(), deep=True))
+        poly_data.SetPoints(points)
+        poly_data.SetLines(lines)
+        poly_data.GetCellData().SetScalars(numpy_to_vtk(np.concatenate(colors), deep=True))
+        return poly_data
 
 
 class _DvhWheelZoomFilter(qt.QObject):
