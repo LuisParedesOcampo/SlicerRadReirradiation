@@ -2436,9 +2436,10 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
             plotChartNode.AddAndObservePlotSeriesNodeID(seriesNode.GetID())
 
-        # Tamaño de letra de la leyenda según cuántas estructuras haya
+        # Largest legend font: _fitDvhLegend reduces it if the structures do not fit in the plot view
         n_curvas = len(curvas_a_dibujar)
-        plotChartNode.SetLegendFontSize(14 if n_curvas <= 10 else (12 if n_curvas <= 18 else 10))
+        self._dvh_legend_max_font = 14 if n_curvas <= 10 else 12
+        plotChartNode.SetLegendFontSize(self._dvh_legend_max_font)
 
         # ==========================================================
         # 4. LÍMITES DE NAVEGACIÓN Y ZOOM CLÍNICO
@@ -2467,6 +2468,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         self.applyDvhLegendStyle()
         self._installDvhWheelZoom()
+        self._onDvhViewResized()  # The plot view gets its final size after the layout change
 
         if dosis_max_global > dosis_limite_eje:
             slicer.util.showStatusMessage(
@@ -2502,10 +2504,67 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             legend.SetInline(mode != 0)
             legend.SetHorizontalAlignment(vtk.vtkChartLegend.RIGHT)
             legend.SetVerticalAlignment(vtk.vtkChartLegend.TOP)
+            self._fitDvhLegend()
             plot_view.scene().SetDirty(True)
             plot_view.update()
         except Exception as e:
             logging.warning(f"Could not set DVH legend position: {e}")
+
+    DVH_LEGEND_MIN_FONT = 6
+
+    @staticmethod
+    def _dvhLegendLayout(n_items, available_height, max_font, min_font, row_height):
+        """Largest font size and padding with which n_items rows fit in the available height.
+        row_height(font) is the height in pixels of a line of text. VTK draws the legend with a height of
+        n_items * (row height + padding) + padding."""
+        for font in range(max_font, min_font - 1, -1):
+            for padding in (5, 3, 1):
+                if n_items * (row_height(font) + padding) + padding <= available_height:
+                    return font, padding
+        return min_font, 1
+
+    def _fitDvhLegend(self):
+        """Adapts the legend to the height of the plot view, so that no structure is cut off."""
+        chart_node = getattr(self, '_dvh_chart_node', None)
+        plot_view = self._getDvhPlotView()
+        if chart_node is None or plot_view is None or not slicer.mrmlScene.IsNodePresent(chart_node):
+            return
+        n_items = chart_node.GetNumberOfPlotSeriesNodes()
+        view_height = plot_view.scene().GetSceneHeight()
+        if n_items < 1 or view_height < 1:
+            return
+        dpi = plot_view.scene().GetRenderer().GetRenderWindow().GetDPI()
+        text_property = vtk.vtkTextProperty()
+        text_property.ShallowCopy(plot_view.chart().GetLegend().GetLabelProperties())
+
+        def row_height(font):
+            text_property.SetFontSize(font)
+            box = [0, 0, 0, 0]
+            # Same reference text that VTK uses to compute the height of the legend rows
+            if vtk.vtkTextRenderer.GetInstance().GetBoundingBox(text_property, "Tgyf", box, dpi):
+                return box[3] - box[2] + 1
+            return 1.4 * font * dpi / 72.0
+
+        # The legend starts below the title of the chart
+        available_height = view_height - 2.5 * chart_node.GetTitleFontSize() * dpi / 72.0
+        font, padding = self._dvhLegendLayout(n_items, available_height, getattr(self, '_dvh_legend_max_font', 12),
+                                              self.DVH_LEGEND_MIN_FONT, row_height)
+        if chart_node.GetLegendFontSize() != font:
+            chart_node.SetLegendFontSize(font)
+        plot_view.chart().GetLegend().SetPadding(padding)
+        # VTK caches the size of the legend and does not notice the font change
+        plot_view.chart().GetLegend().Modified()
+
+    def _onDvhViewResized(self):
+        # Deferred until the plot view has its new size
+        if getattr(self, '_dvh_legend_fit_pending', False):
+            return
+        self._dvh_legend_fit_pending = True
+        qt.QTimer.singleShot(100, self._refitDvhLegend)
+
+    def _refitDvhLegend(self):
+        self._dvh_legend_fit_pending = False
+        self.applyDvhLegendStyle()
 
     def _onDvhChartModified(self, caller=None, event=None):
         # Se difiere para no modificar el nodo dentro de su propio evento de interacción
@@ -4672,7 +4731,7 @@ class _DashedContours(VTKObservationMixin):
 
 
 class _DvhWheelZoomFilter(qt.QObject):
-    """Intercepta la rueda del ratón en la vista del DVH para usar un zoom acotado."""
+    """Bounded wheel zoom in the DVH view. It also refits the legend when the view is resized."""
 
     def __init__(self, widget):
         qt.QObject.__init__(self)
@@ -4685,6 +4744,8 @@ class _DvhWheelZoomFilter(qt.QObject):
             except Exception as e:
                 logging.warning(f"DVH wheel zoom error: {e}")
                 return False
+        if event.type() == qt.QEvent.Resize:
+            self._widget._onDvhViewResized()
         return False
 
 
