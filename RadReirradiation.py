@@ -1203,7 +1203,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             node.RemoveAttribute("VolumeType")
             owner = owners[node.GetID()]
             # Data without a patient (e.g. an external Monte Carlo dose) is offered too, except our own results
-            is_result = "_RESAMPLED" in node.GetName().upper() or "EQD2" in node.GetName().upper()
+            is_result = (node == getattr(self, "eqd2_node", None)
+                         or any(tag in node.GetName().upper() for tag in ("_RESAMPLED", "EQD2")))
             if owner in selected or (not owner and not is_result):
                 if node.IsA("vtkMRMLSegmentationNode"):
                     volume_type = "RS"
