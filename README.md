@@ -239,6 +239,8 @@ If the automatic registration algorithms do not yield favorable results, or if y
 
 ⚠️ CRITICAL STEP: Whether you choose Path A or Path B, you must click the final action button at the bottom of the panel (Auto Registration and Dose Resample OR Apply Manual Alignment / Resample Dose). This step is mandatory. It not only locks the image fusion but also mathematically resamples the previous RTDOSE grid to match the current patient geometry, preventing matrix dimension errors during the biological summation.
 
+**Repeating the registration:** To improve a registration, click **Auto-Center CTs** again: the sliders go back to zero and the previous CT and its structures return to the starting position and move together again. From that moment the dose of the earlier registration no longer matches them, so the EQD2 calculation, and the metrics and DVH of visible RT1 structures, are blocked until you register again. Calculate the EQD2 again after the new registration.
+
 **Visualizing the Fusion Results:**
 
 After the registration is complete, it is highly recommended to perform a visual Quality Assurance (QA). Use Slicer's native foreground/background fade sliders (located at the top of the 2D slice views) to blend the Previous CT and Current CT. This visual check ensures the accuracy of the alignment before proceeding to the dose calculation.

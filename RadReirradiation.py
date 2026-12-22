@@ -45,6 +45,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.logic = None
         self._hidden_boost_a_node = None
         self._registered_boost_a_node = None
+        # True while the RT1 CT and structures are in a manual position that the resampled dose does not have yet
+        self._alignment_pending = False
 
     def setup(self):
         ScriptedLoadableModuleWidget.setup(self)
@@ -856,6 +858,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.eqd2_node = None
         self._hidden_boost_a_node = None
         self._registered_boost_a_node = None
+        self._alignment_pending = False
         self.manual_transform_node = None
         self.base_translation = [0.0, 0.0, 0.0]
 
@@ -1379,19 +1382,16 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self.base_translation = cf - cm
 
             # Resetear barras visualmente (sin disparar el evento)
-            self.sliderX.blockSignals(True);
-            self.sliderY.blockSignals(True);
-            self.sliderZ.blockSignals(True)
-            self.sliderX.value = 0;
-            self.sliderY.value = 0;
-            self.sliderZ.value = 0;
-            self.sliderX.blockSignals(False);
-            self.sliderY.blockSignals(False);
-            self.sliderZ.blockSignals(False)
+            for slider in (self.sliderX, self.sliderY, self.sliderZ,
+                           self.sliderPitch, self.sliderRoll, self.sliderYaw):
+                slider.blockSignals(True)
+                slider.value = 0
+                slider.blockSignals(False)
 
             self.updateManualTransform(0, 0, 0)
             moving_ct.SetAndObserveTransformNodeID(self.manual_transform_node.GetID())
             self._attachPreviousStructuresToManualAlignment()
+            self._alignment_pending = True
 
             slicer.util.setSliceViewerLayers(background=fixed_ct, foreground=moving_ct, foregroundOpacity=0.5)
             slicer.modules.markups.logic().JumpSlicesToLocation(cf[0], cf[1], cf[2], True)
@@ -1419,6 +1419,9 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     self.updateManualTransform(
                         self.sliderX.value, self.sliderY.value, self.sliderZ.value,
                         self.sliderPitch.value, self.sliderRoll.value, self.sliderYaw.value)
+                    moving_ct = self.moving_ct_selector.currentNode()
+                    if moving_ct and moving_ct.GetTransformNodeID() == self.manual_transform_node.GetID():
+                        self._alignment_pending = True
             except:
                 pass  # Ignorar silenciosamente si el nodo es un fantasma
 
@@ -1567,6 +1570,9 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             # ==========================================================
             # 3. RECOLECCIÓN DE VARIABLES (Base y Boost)
             # ==========================================================
+            if self._alignment_pending:
+                raise ValueError("The RT1 alignment was changed after the last registration. "
+                                 "Run the registration in Panel 2 again before calculating the EQD2.")
             dose_a_node = self.dose_a_selector.currentNode()
             dose_b_node = self.dose_b_selector.currentNode()
             if self._isAssignedAsCt(dose_a_node) or self._isAssignedAsCt(dose_b_node):
@@ -1845,6 +1851,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             # Resampled RT1 boost (not shown in the UI) and the boost it was made from
             self._hidden_boost_a_node = aligned_boost_node
             self._registered_boost_a_node = boost_rt1_node
+            self._alignment_pending = False
 
             # Restaurar la estructura que el usuario estaba visualizando
             if estructura_visualizacion_activa:
@@ -1982,14 +1989,24 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self._applyCurrentStructuresStyle(current)
 
     def _attachPreviousStructuresToManualAlignment(self):
-        """Moves the RT1 structures together with the RT1 CT during pre-alignment.
-        Registered structures are left untouched: they must stay consistent with the resampled dose."""
-        node = self.moving_rtstruct_selector.currentNode()
-        if (not node or node == self.fixed_rtstruct_selector.currentNode() or not self._isFastLoaded(node)
-                or node.GetName().endswith("_REGISTERED")):
+        """Moves the RT1 structures together with the RT1 CT during pre-alignment, also when they were already
+        registered. The dose of that registration stops matching them, see _alignment_pending."""
+        node = self._previousStructures()
+        if not node:
             return
         node.SetAndObserveTransformNodeID(self.manual_transform_node.GetID())
         self._applyPreviousStructuresStyle(node)
+
+    def _blockedByPendingAlignment(self):
+        """Warns and returns True if RT1 structures would be evaluated on a dose that was not moved with them."""
+        node = self._previousStructures()
+        if not self._alignment_pending or not node or not self._anyStructureVisible([node]):
+            return False
+        slicer.util.warningDisplay(
+            "The RT1 alignment was changed and the dose has not been registered again, so the RT1 structures "
+            "do not match the dose.\n\nRun the registration in Panel 2 and calculate the EQD2 again, "
+            "or hide the RT1 structures.", windowTitle="Registration Pending")
+        return True
 
     def autoSelectLatestRTStruct(self):
         """
@@ -2151,6 +2168,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def onCalculateMetrics(self):
         """Calcula métricas forzando la actualización de los datos de dosis visibles (Soporta Dxcc)"""
+        if self._blockedByPendingAlignment():
+            return
         import numpy as np
 
         # Identificar el volumen activo en el visor rojo
@@ -2267,6 +2286,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
     def onGenerateDVH(self):
         """Genera el DVH con Zoom Clínico, ejes acotados (sin zoom al vacío) y leyenda fuera de la gráfica"""
+        if self._blockedByPendingAlignment():
+            return
         import numpy as np
         import vtk
 
