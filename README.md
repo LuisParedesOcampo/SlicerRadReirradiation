@@ -13,10 +13,11 @@ Version 3.1 focuses on dose visualization, DVH usability (especially for brachyt
 - **Interactive EQD2 Dose Colorwash (Eclipse-style):** New *Dose Colorwash (Summed EQD2)* controls right below the *Calculate Cumulative EQD2 Dose* button: a min/max dose range slider (Gy), opacity slider and an option to hide dose above the maximum instead of saturating it in red. Quick presets: **Auto**, **% of Rx** (editable, default 10–110% of the reference dose) and **Brachy** (20–200% of Rx, hot spots hidden). Restores contrast both in external beam plans (no more "all red") and in brachytherapy (hot spots no longer wash out the scale).
 - **Brachytherapy-ready DVH:** The dose axis is limited to the D0.1% of the hottest structure (+20%), so near-source voxels with thousands of Gy no longer flatten the curves. Curves are no longer truncated artificially and are built with 0.1 Gy resolution.
 - **Bounded DVH navigation:** Zoom and pan stay within [0, dose limit] × [0, volume limit]; the plot never drifts into empty negative space. Mouse-wheel zoom is centered on the cursor and reverses exactly. New **Clinical Zoom** and **Full Dose Range** buttons.
-- **DVH legend outside the plot:** The legend is placed on the right side, outside the curves, with font size adapted to the number of structures (options: right side, inside, hidden).
+- **DVH legend outside the plot:** The legend is placed on the right side, outside the curves, with font size adapted to the number of structures and the height of the plot view (options: right side, inside, hidden).
 - **Reliable DVH tooltips:** Dose/volume values now appear when hovering any part of a curve, including steep fall-offs.
-- **Smart DICOM Loader fix:** With 3 or more studies, choosing the RT1/RT2 dates in the *Multiple Studies Detected* dialog now loads the data correctly (it previously did nothing). A warning is shown if the RT1 date is later than RT2.
-- **New Analysis (Clear All Data):** New button in Panel 1 that clears the whole scene, frees memory and resets every panel before loading a new patient. Panels also reset on *File > Close Scene*. If several patients are loaded, Auto-match and Manual-match offer to remove the other patients and previous results.
+- **Fast Load with structure selection:** New button in Panel 1 that loads the CT, the dose and only the structures you choose for RT1 and RT2, and assigns them automatically. Unused structures (body, couch, rings...) no longer slow down the loading. It replaces the date-based *Auto-match* button.
+- **More robust Manual-match:** It is always available as a backup and does not depend on Fast Load. It now also works with data without DICOM information, supports the same person registered with two patient IDs, and keeps the study dates for the PDF report.
+- **New Analysis (Clear All Data):** New button in Panel 1 that clears the whole scene, frees memory and resets every panel before loading a new patient. Panels also reset on *File > Close Scene*. If several patients are loaded, Manual-match offers to remove the other patients and previous results.
 
 ## 🚀 What's New in Version 3.0 (Major Clinical Update)
 
@@ -164,23 +165,33 @@ Launching the Module:
 
 **2. Panel 1: Load Reirradiation Data**
 
-Launch the **RadReirradiation** module. If data from a previous analysis is still loaded, click **New Analysis (Clear All Data)** first: it clears the scene, frees memory and resets every panel. Then load the new patient from the DICOM browser.
+Launch the **RadReirradiation** module. If data from a previous analysis is still loaded, click **New Analysis (Clear All Data)** first: it clears the scene, frees memory and resets every panel. Then load the new patient with one of these two methods.
 
-Use the **Load Data: Auto-match (by date)** button to automatically scan the DICOM database, identify the loaded patient, and assign the correct CTs, Doses, and RTSTRUCTs based on chronological order. 
-- If multiple treatment dates are detected, a dialog will prompt you to select the dates to compare (RT1 = previous, RT2 = current). A warning appears if the RT1 date is later than RT2.
-- If more than one patient is loaded, after choosing the patient you will be offered to remove the others (and previous results) from the scene.
-- If your TPS exported the data on the exact same date, use the **Manual-match** button to bypass the strict date filter.
-- **Sequential Boosts:** If either plan includes a boost, check the *Add Sequential Boost* box. A fail-safe mechanism ensures you manually assign the Base Dose and Boost Dose to prevent clinical swapping errors.
-  
-<img width="638" height="535" alt="LOAD DATA" src="https://github.com/user-attachments/assets/245f0880-b254-454f-8c92-274c16ab7b7d" />
+**Option A: Fast Load (default method)**
 
-While the **Auto-match (by date)** algorithm is designed to handle 95% of standard clinical workflows, the **Manual-match** mode acts as a critical fail-safe. It temporarily removes the strict DICOM chronological filters, allowing the medical physicist to freely assign any loaded volume to any specific role.
+SlicerRT builds a 3D surface for every structure of an RTSTRUCT while loading it, even for structures that are never analyzed. **Fast Load: Select Data and Structures** loads only the ones you need. It replaces the *Load* step of the DICOM browser:
+
+1. Click **Fast Load** and choose the patient. If the DICOM files are not in the Slicer database yet, use **Import DICOM Folder...** (the files are linked, not copied, so keep the folder until the analysis is finished). Include the RT Plans in the folder: the number of fractions is read from them.
+2. Check the study, RTSTRUCT, CT and dose proposed for RT1 (oldest study) and RT2 (newest study). If a study has several doses, you must choose the base dose and, if applicable, the boost dose.
+3. Check the structures to load. Body, skin, couch and rings are unchecked by default. Click **Load**.
+
+The original RTSTRUCT is never modified, and the selected structures are built by SlicerRT with their original contours. If you need another structure later, click **Add Structures**; there is no need to reload the patient. Fast Load clears the scene before loading.
+
+**Option B: Manual-match (backup method)**
+
+Use it whenever Fast Load cannot read your data. It does not depend on Fast Load: it works with whatever is in the scene.
+
+1. Load the CT, RD and RS files from the DICOM browser (see *Importing into 3D Slicer*), or open a saved Slicer scene.
+2. Click **Load Data: Manual-match**. If more than one patient is loaded, choose one; you will be offered to remove the others. If they are the same person with different patient IDs, choose *All of them*.
+3. Assign each CT, dose and structure set to RT1 or RT2. The study dates appear in the panel titles, with a notice if RT1 is later than RT2.
 
 **When to use Manual-match:**
-- **Auto-match Failure or Misassignment:** If the algorithm fails to group the CT, RTDOSE, and RTSTRUCT correctly due to missing, corrupted, or anonymized DICOM metadata (e.g., stripped `StudyDate` tags).
-- **Same-Day Consolidations:** When the Treatment Planning System (TPS) exports both the historical dose and the current plan under the exact same date and timestamp, making chronological sorting impossible.
-- **Complex Multi-Plan Scenarios:** When dealing with multiple sum plans, composite doses, or comparative evaluations where the user needs absolute, granular control over which specific dose matrix is assigned to RT1 (Previous) or RT2 (Current).
-- **External Data Imports:** When importing imaging or dose matrices from third-party software (like synthetic CTs or external Monte Carlo dose engines) that do not conform to standard TPS DICOM hierarchy trees.
+- **Fast Load failure:** Missing, corrupted or anonymized DICOM metadata.
+- **Different patient IDs:** The previous treatment was exported with another patient ID.
+- **Saved scenes and external data:** Slicer scenes, synthetic CTs or external Monte Carlo doses that do not come from the DICOM database. Volumes without DICOM information are not filtered by type, so check each assignment.
+
+**Sequential Boosts:** Check the *Add Sequential Boost* box and assign the base dose and the boost dose yourself.
+
 **Assigning Volumes:**
   
 <img width="635" height="539" alt="manual load" src="https://github.com/user-attachments/assets/7939ab9b-5ee4-4270-b10c-4eb5137d95fd" />
@@ -202,7 +213,7 @@ Since TPS exports often generate generic names (In this example, the RTDOSE file
 **3. Panel 2: Pre-Alignment, Image Registration and Dose Resample**
 
 Before computing any biological dose, both CTs must be spatially aligned. Click the "Auto-Center CTs" button. This will automatically match the mathematical centers of both image sets, providing an excellent starting point.
-At this point, if all the structres are visible it is recommended to hide the structures to better visualize the Pre-Aligment and image Registration results. To do this, use module 2 (Structures visualization), and press the "Hide all structures" button.
+Structures loaded with **Fast Load** stay visible, and the previous (RT1) ones move together with the previous CT during the pre-alignment. Structures loaded from the DICOM browser are hidden automatically, because the whole structure set is loaded. Use the show/hide buttons of Panel 3 (Structures Visualization) to change this at any time.
 
 <img width="1797" height="918" alt="Autecenter2" src="https://github.com/user-attachments/assets/de742b8b-8095-44eb-a648-d5f61388c0ad" />
 
@@ -235,11 +246,17 @@ After the registration is complete, it is highly recommended to perform a visual
 <img width="1886" height="873" alt="registration succesfull" src="https://github.com/user-attachments/assets/efbce12f-1568-4fa5-a7a7-97b9d5ff63ac" />
 
 
+**Dose safety checks:** *RD Previous (Resampled)* and *RD Planned (Current)* only list doses and stay empty until the registration assigns them. The EQD2 calculation stops if a volume is not a dose, if RT1 and RT2 use the same volume, or if both dose grids are not at the same position.
+
 **4. Panel 3: Structures Visualization, Biological Configuration and EQD2 Calculations**
 
 Once the image registration and dose resampling are complete, it is time to define the specific structures you want to evaluate for the re-irradiation summation.
 Visualizing the Target Structures:
 Navigate to Module 3 (Structures Visualization). You can choose to use either the Previous or the Current Structure Set (RTSTRUCT) from the dropdown menu. Expand the list and toggle the "eye" icon (visibility) ON only for the specific structures you wish to include in the dosimetric analysis (e.g., PTVs and critical OARs). The algorithm will solely process the structures that are visible in the scene.
+
+Three buttons show or hide all the structures, the previous set (RT1) or the current set (RT2). Each button displays the action it will perform: if any structure of the set is visible it hides them, otherwise it shows them all.
+
+In the slice views, **RT1 (Previous) structures are drawn with dashed contours** and RT2 (Current) structures with solid contours, both without fill, so the same organ can be told apart in both treatments even with the same color.
 
 Click **Generate / Update Biological Roles Table**.
 For every visible structure, you must configure:
@@ -250,7 +267,7 @@ For every visible structure, you must configure:
 
 <img width="1917" height="881" alt="BOLOGICAL TABLE 2" src="https://github.com/user-attachments/assets/4efd0e94-b9fd-4ada-825e-62c2cc202caa" />
 
-Check the number of delivered/planned fractions for both the Base and Boost plans in Panel 1. Click **Calculate Cumulative EQD2 Dose**. The voxel-by-voxel LQ engine will compute the final biological dose and render an Eclipse-style color wash directly on the fixed CT.
+Check the number of delivered/planned fractions for both the Base and Boost plans in Panel 1. If a boost is checked but its dose or its number of fractions is missing, the calculation stops instead of leaving the boost out. Click **Calculate Cumulative EQD2 Dose**. The voxel-by-voxel LQ engine will compute the final biological dose and render an Eclipse-style color wash directly on the fixed CT.
 
 **Adjusting the Dose Colorwash:** Right below the calculate button, the *Dose Colorwash (Summed EQD2)* group lets you tune the display in real time:
 - **Dose range (Gy):** Lower handle = dose below this value is not colored. Upper handle = dose shown in the hottest color (red).
@@ -263,7 +280,7 @@ Check the number of delivered/planned fractions for both the Base and Boost plan
 **5. Panel 4: EQD2 Metrics, DVH, Export Dicom and PDF Report**
 
 - **Metrics Table:** Adjust the *DMax Volume Constraint* (e.g., 0.03 cc) and click **Calculate Metrics EQD2** to extract precise DMax and DMean values for all configured structures.
-- **DVH:** Click **Show DVH** to plot interactive Dose-Volume Histograms (toggle between relative % and absolute cc). Use **Clinical Zoom** / **Full Dose Range** and the *DVH Legend* option to adjust the view.
+- **DVH:** Click **Show DVH** to plot interactive Dose-Volume Histograms (toggle between relative % and absolute cc). As with the contours, RT1 (previous) curves are dashed and RT2 (current) curves are solid. Use **Clinical Zoom** / **Full Dose Range** and the *DVH Legend* option to adjust the view.
 - **Export:** 
   - **Export EQD2 to DICOM:** Packages the accumulated dose into a standard RTDOSE file (with a shadow RTPLAN) for direct TPS import.
   - **Export Clinical Report (PDF):** Generates a print-ready document containing patient metadata, elapsed time, biological configuration, and metric results for legal traceability.

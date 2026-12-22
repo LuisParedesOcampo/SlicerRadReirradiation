@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import vtk
 import ctk
 import qt
@@ -42,6 +43,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         ScriptedLoadableModuleWidget.__init__(self, parent)
         VTKObservationMixin.__init__(self)
         self.logic = None
+        self._hidden_boost_a_node = None
+        self._registered_boost_a_node = None
 
     def setup(self):
         ScriptedLoadableModuleWidget.setup(self)
@@ -68,32 +71,36 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.new_analysis_button.connect('clicked(bool)', self.onNewAnalysisClicked)
         loadDataFormLayout.addRow(self.new_analysis_button)
 
-        load_buttons_layout = qt.QHBoxLayout()
+        # Fast loader: reads the DICOM database directly and loads only the chosen structures
+        fast_load_layout = qt.QHBoxLayout()
+        self.fast_load_button = qt.QPushButton("Fast Load: Select Data and Structures")
+        self.fast_load_button.setStyleSheet(
+            "background-color: #27ae60; color: white; padding: 5px; font-weight: bold;")
+        self.fast_load_button.setToolTip(
+            "Loads CT, dose and ONLY the structures you choose for RT1 and RT2, and assigns them automatically.\n"
+            "Much of the DICOM loading time is spent building 3D surfaces for structures that are never used\n"
+            "(body, couch, rings...).")
+        self.fast_load_button.connect('clicked(bool)', self.onFastLoadClicked)
+        self.add_structures_button = qt.QPushButton("Add Structures")
+        self.add_structures_button.setStyleSheet("padding: 5px; font-weight: bold;")
+        self.add_structures_button.setToolTip(
+            "Adds structures that were left out in Fast Load, without reloading the patient.")
+        self.add_structures_button.connect('clicked(bool)', self.onAddStructuresClicked)
+        fast_load_layout.addWidget(self.fast_load_button, 7)
+        fast_load_layout.addWidget(self.add_structures_button, 3)
+        loadDataFormLayout.addRow(fast_load_layout)
 
-        # Botón Principal (Automático) - Mantenemos la lógica intacta
-        self.auto_detect_button = qt.QPushButton("Load Data: Auto-match (by date)")
-        self.auto_detect_button.setStyleSheet(
-            "background-color: #8e44ad; color: white; padding: 5px; font-weight: bold;")
-        self.auto_detect_button.setToolTip(
-            "It scans the DICOM hierarchy, automatically separates the old study from the new one, and prevents data cross-contamination.")
-
-        # Botón Secundario (Manual Override)
+        # Backup method: works with whatever is in the scene and does not depend on Fast Load
         self.manual_load_button = qt.QPushButton("Load Data: Manual-match")
         self.manual_load_button.setStyleSheet(
             "background-color: #e67e22; color: white; padding: 5px; font-weight: bold;")
         self.manual_load_button.setToolTip(
-            "Unlock the selectors to manually assign each volume (CT, Dose, Structures) per patient.")
-
-        # Añadimos los botones al layout horizontal (Proporción 70% Automático / 30% Manual)
-        load_buttons_layout.addWidget(self.auto_detect_button, 7)
-        load_buttons_layout.addWidget(self.manual_load_button, 3)
-
-        # Añadimos el layout horizontal al formulario
-        loadDataFormLayout.addRow(load_buttons_layout)
-
-        # Conexiones
-        self.auto_detect_button.connect('clicked(bool)', self.onAutoDetectStudies)
+            "Backup method if Fast Load cannot read your data.\n"
+            "Load the files from the DICOM module (or open a saved scene), click here and assign each CT, dose\n"
+            "and structure set by hand.")
         self.manual_load_button.connect('clicked(bool)', self.onManualLoadClicked)
+        loadDataFormLayout.addRow(self.manual_load_button)
+        self._manual_patient_name = None  # Only set while Manual-match is active
 
         # =======================================================
         # GRUPO 1: DATOS PREVIOS (MÓVILES) -> Etiqueta "PREV"
@@ -386,24 +393,28 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         self.dose_a_selector = slicer.qMRMLNodeComboBox()
         self.dose_a_selector.nodeTypes = ["vtkMRMLScalarVolumeNode"]
-        self.dose_a_selector.selectNodeUponCreation = True
+        self.dose_a_selector.selectNodeUponCreation = False
         self.dose_a_selector.addEnabled = False
         self.dose_a_selector.removeEnabled = False
-        self.dose_a_selector.noneEnabled = False
+        self.dose_a_selector.noneEnabled = True
         self.dose_a_selector.showHidden = False
         self.dose_a_selector.showChildNodeTypes = True
+        # Only doses are listed, and nothing is selected until the registration (or the user) assigns them
+        self.dose_a_selector.addAttribute("vtkMRMLScalarVolumeNode", self.logic.DOSE_INPUT_ATTRIBUTE, "True")
         self.dose_a_selector.setMRMLScene(slicer.mrmlScene)
         self.dose_a_selector.setToolTip("Verify the dose matrix for the Previous Radiation Course (Resampled).")
         resampled_layout.addRow("RD Previous (Resampled): ", self.dose_a_selector)
 
         self.dose_b_selector = slicer.qMRMLNodeComboBox()
         self.dose_b_selector.nodeTypes = ["vtkMRMLScalarVolumeNode"]
-        self.dose_b_selector.selectNodeUponCreation = True
+        self.dose_b_selector.selectNodeUponCreation = False
         self.dose_b_selector.addEnabled = False
         self.dose_b_selector.removeEnabled = False
-        self.dose_b_selector.noneEnabled = False
+        self.dose_b_selector.noneEnabled = True
         self.dose_b_selector.showHidden = False
         self.dose_b_selector.showChildNodeTypes = True
+        # Only doses are listed, and nothing is selected until the registration (or the user) assigns them
+        self.dose_b_selector.addAttribute("vtkMRMLScalarVolumeNode", self.logic.DOSE_INPUT_ATTRIBUTE, "True")
         self.dose_b_selector.setMRMLScene(slicer.mrmlScene)
         self.dose_b_selector.setToolTip("Verify the dose matrix for the Current Planned Course.")
         resampled_layout.addRow("RD Planned (Current): ", self.dose_b_selector)
@@ -436,25 +447,19 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         structuresFormLayout.addRow("Select Structures set: ", self.rtstruct_selector)
 
-        # --- CONTENEDOR HORIZONTAL PARA LOS BOTONES ---
-        visibilityButtonsLayout = qt.QHBoxLayout()
-
-        # Botón Mostrar Todo (Verde para acción positiva)
-        self.show_all_button = qt.QPushButton("Show All Structures")
-        self.show_all_button.setStyleSheet("background-color: #27ae60; color: white; padding: 5px;")
-        visibilityButtonsLayout.addWidget(self.show_all_button)
-
-        # Botón Ocultar Todo (Azul oscuro para contraste)
-        self.hide_all_button = qt.QPushButton("Hide All Structures")
-        self.hide_all_button.setStyleSheet("background-color: #34495e; color: white; padding: 5px;")
-        visibilityButtonsLayout.addWidget(self.hide_all_button)
-
-        # Agregar el contenedor horizontal al layout principal
-        structuresFormLayout.addRow(visibilityButtonsLayout)
-
-        # Conectar los botones a sus respectivas funciones
-        self.show_all_button.connect('clicked(bool)', self.onShowAllStructures)
-        self.hide_all_button.connect('clicked(bool)', self.onHideAllStructures)
+        # --- VISIBILITY BUTTONS: each one shows or hides its structures, depending on what is visible now ---
+        visibilityLayout = qt.QHBoxLayout()
+        self.visibility_buttons = {}
+        for key in self._STRUCTURE_GROUPS:
+            button = qt.QPushButton()
+            button.setToolTip("Only visible structures are included in the roles table, the metrics and the DVH.")
+            button.connect('clicked(bool)', lambda checked=False, key=key: self.onToggleStructures(key))
+            visibilityLayout.addWidget(button)
+            self.visibility_buttons[key] = button
+        structuresFormLayout.addRow(visibilityLayout)
+        structuresFormLayout.addRow(qt.QLabel("Slice views: RT1 (Previous) = dashed contours, RT2 (Current) = solid contours"))
+        self._observed_display_nodes = []
+        self._dashed_contours = _DashedContours()
 
         # 2. Inyectar la Tabla Nativa de Segmentos de Slicer
         self.segments_table = slicer.qMRMLSegmentsTableView()
@@ -766,8 +771,19 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                                              lambda node: self.attemptSilentFractionExtraction(node,
                                                                                                self.fractions_b_spinbox))
 
+        for selector in (self.moving_dose_selector, self.fixed_dose_selector):
+            selector.connect('currentNodeChanged(vtkMRMLNode*)', self._updateDoseInputs)
+        self._updateDoseInputs()
+
+        # Manual-match: the study dates in the titles (used by the PDF report) follow the selection
+        for selector in (self.moving_ct_selector, self.moving_dose_selector,
+                         self.fixed_ct_selector, self.fixed_dose_selector):
+            selector.connect('currentNodeChanged(vtkMRMLNode*)', self._updateManualTitles)
+
         # Empuja todo hacia arriba para que quede ordenado
         self.layout.addStretch(1)
+
+        self._updateVisibilityButtons()
 
         # Guardamos el estado inicial de la interfaz para poder restaurarlo en un análisis nuevo
         self._ui_defaults = self._captureUiDefaults()
@@ -776,7 +792,11 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndCloseEvent, self.onSceneEndClose)
 
     def cleanup(self):
+        self._dashed_contours.cleanup()
         self.removeObservers()
+
+    def enter(self):
+        self._updateVisibilityButtons()
 
     # ====================================================================================================================
     # NUEVO ANÁLISIS: LIMPIEZA DE ESCENA, MEMORIA E INTERFAZ
@@ -835,11 +855,12 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._dvh_series_ids = []
         self.eqd2_node = None
         self._hidden_boost_a_node = None
-        self._hidden_boost_b_node = None
+        self._registered_boost_a_node = None
         self.manual_transform_node = None
         self.base_translation = [0.0, 0.0, 0.0]
 
         # Selectores de nodos
+        self._manual_patient_name = None
         self._setSelectorsMode("STRICT")
         for attr, w in list(self.__dict__.items()):
             if isinstance(w, slicer.qMRMLNodeComboBox):
@@ -872,6 +893,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             pass
 
     def onSceneEndClose(self, caller=None, event=None):
+        self._dashed_contours.setNode(None)
         self.resetAnalysisUI()
 
     def onNewAnalysisClicked(self):
@@ -887,7 +909,174 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         slicer.mrmlScene.Clear(0)  # Dispara EndCloseEvent -> resetAnalysisUI()
         gc.collect()
         slicer.app.processEvents()
-        slicer.util.showStatusMessage("Scene cleared. Load the new patient from the DICOM browser.")
+        slicer.util.showStatusMessage("Scene cleared. Load the new patient with Fast Load or from the DICOM browser.")
+
+    # ====================================================================================================================
+    # FAST LOAD: CT, DOSE AND ONLY THE SELECTED STRUCTURES
+    # ====================================================================================================================
+    def _offerManualLoad(self, message):
+        """Explains why there is nothing to work with and leads the user to the manual method."""
+        if slicer.util.confirmYesNoDisplay(
+                f"{message}\n\nTo load the data manually, load the files from the DICOM module, come back to "
+                "RadReirradiation and click 'Load Data: Manual-match'.\n\nOpen the DICOM module now?",
+                windowTitle="Manual Load"):
+            slicer.util.selectModule("DICOM")
+
+    def _checkFastLoadRequirements(self):
+        if not slicer.dicomDatabase or not slicer.dicomDatabase.isOpen:
+            self._offerManualLoad("The DICOM database is not open, so its data cannot be read.")
+            return False
+        if 'DicomRtImportExportPlugin' not in getattr(slicer.modules, 'dicomPlugins', {}):
+            slicer.util.warningDisplay(
+                "The SlicerRT extension is required to load RTDOSE and RTSTRUCT files.",
+                windowTitle="Fast Load")
+            return False
+        return True
+
+    def onFastLoadClicked(self, *args):
+        if not self._checkFastLoadRequirements():
+            return
+        try:
+            dialog = _FastLoadDialog(self.logic)
+            accepted = dialog.exec_()
+        except Exception as e:
+            logging.exception("Fast Load could not read the DICOM database")
+            self._offerManualLoad(f"Fast Load could not read the DICOM database:\n{str(e)}")
+            return
+        if not accepted:
+            return
+        selection = dialog.selection
+
+        has_data = (slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")
+                    or slicer.util.getNodesByClass("vtkMRMLSegmentationNode"))
+        if has_data and not slicer.util.confirmOkCancelDisplay(
+                "The scene already contains data. Fast Load starts a new analysis and will remove ALL data "
+                "from the scene.\n\nExport any report or DICOM you need before continuing.\n\nContinue?",
+                windowTitle="Fast Load"):
+            return
+        slicer.mrmlScene.Clear(0)  # Triggers EndCloseEvent -> resetAnalysisUI()
+
+        import time
+        start = time.time()
+        missing = []
+        loaded = {}
+        steps = []
+        for prefix, label in (("PREV", "RT1"), ("CURR", "RT2")):
+            for kind in ("CT", "RS", "DOSE", "BOOST"):
+                if selection[prefix].get(kind):
+                    steps.append((prefix, label, kind))
+        progress = slicer.util.createProgressDialog(maximum=len(steps), windowTitle="Fast Load", autoClose=False)
+        progress.setCancelButton(None)
+        try:
+            for index, (prefix, label, kind) in enumerate(steps):
+                progress.labelText = f"Loading {label}: {self._FAST_LOAD_LABELS[kind]}..."
+                progress.value = index
+                slicer.app.processEvents()
+                step_start = time.time()
+                item = selection[prefix][kind]
+                if kind == "CT":
+                    node = self.logic.loadCtSeries(item["files"])
+                elif kind == "RS":
+                    node, not_loaded = self.logic.loadStructures(item["file"], item["rois"])
+                    node.SetAttribute(self.logic.STRUCT_UID_ATTRIBUTE, item["uid"])
+                    missing += [f"{label}: {name}" for name in not_loaded]
+                else:
+                    node = self.logic.loadRtFile(item["file"], "vtkMRMLScalarVolumeNode")
+                    if node is None:
+                        raise RuntimeError(f"The file {os.path.basename(item['file'])} did not produce a dose volume.")
+                loaded[(prefix, kind)] = node
+                logging.info(f"Fast Load: {label} {kind} loaded in {time.time() - step_start:.1f} s")
+            self._assignFastLoadedNodes(selection, loaded)
+        except Exception as e:
+            logging.exception("Fast Load failed")
+            progress.close()
+            # Never leave a half-loaded patient in the scene
+            slicer.mrmlScene.Clear(0)
+            self._offerManualLoad(f"Fast Load failed and the scene was cleared:\n{str(e)}")
+            return
+        progress.close()
+
+        elapsed = time.time() - start
+        logging.info(f"Fast Load: total time {elapsed:.1f} s")
+        slicer.util.showStatusMessage(f"Fast Load completed in {elapsed:.0f} s for {selection['patient']}")
+        self._warnMissingStructures(missing)
+
+    _FAST_LOAD_LABELS = {"CT": "CT", "RS": "structures", "DOSE": "dose", "BOOST": "boost dose"}
+
+    def _warnMissingStructures(self, missing):
+        if missing:
+            slicer.util.warningDisplay(
+                "These structures could not be loaded as contours (they are empty or contain a single point):\n\n"
+                + "\n".join(missing), windowTitle="Structures Not Loaded")
+
+    def _assignFastLoadedNodes(self, selection, loaded):
+        """Tags the loaded nodes with their role and assigns them to the Panel 1 selectors."""
+        for (prefix, kind), node in loaded.items():
+            volume_type = "DOSE" if kind == "BOOST" else kind
+            node.SetAttribute("RadReirradiationRole", f"{prefix}_{volume_type}")
+            node.SetAttribute("VolumeType", volume_type)
+        self._manual_patient_name = None
+        self._setSelectorsMode("STRICT")
+        slicer.app.processEvents()
+
+        patient = selection["patient"]
+        self.rt1_groupBox.setTitle(
+            f"RT1: Previous Treatment (Moving)  [ {patient} | Date: {selection['PREV']['date']} ]")
+        self.rt2_groupBox.setTitle(f"RT2: Current Plan (Fixed)  [ {patient} | Date: {selection['CURR']['date']} ]")
+
+        selectors = {
+            ("PREV", "CT"): self.moving_ct_selector, ("PREV", "DOSE"): self.moving_dose_selector,
+            ("PREV", "RS"): self.moving_rtstruct_selector, ("PREV", "BOOST"): self.moving_boost_dose_selector,
+            ("CURR", "CT"): self.fixed_ct_selector, ("CURR", "DOSE"): self.fixed_dose_selector,
+            ("CURR", "RS"): self.fixed_rtstruct_selector, ("CURR", "BOOST"): self.fixed_boost_dose_selector,
+        }
+        self.boost_a_checkbox.setChecked(("PREV", "BOOST") in loaded)
+        self.boost_b_checkbox.setChecked(("CURR", "BOOST") in loaded)
+        for key, selector in selectors.items():
+            selector.setCurrentNode(loaded.get(key))
+
+        self.autoSelectLatestRTStruct()
+        slicer.util.setSliceViewerLayers(background=loaded[("CURR", "CT")], foreground=None, fit=True)
+
+    def onAddStructuresClicked(self, *args):
+        if not self._checkFastLoadRequirements():
+            return
+        candidates = []
+        for label, selector in (("RT1", self.moving_rtstruct_selector), ("RT2", self.fixed_rtstruct_selector)):
+            node = selector.currentNode()
+            uid = node.GetAttribute(self.logic.STRUCT_UID_ATTRIBUTE) if node else None
+            path = slicer.dicomDatabase.fileForInstance(uid) if uid else None
+            if not path or not os.path.exists(path):
+                continue
+            already = self.logic.loadedRoiNumbers(node)
+            rois = [r for r in self.logic.readRoiList(path) if r["number"] not in already]
+            if rois:
+                candidates.append((label, node, path, rois))
+        if not candidates:
+            slicer.util.infoDisplay(
+                "There are no additional structures to load.\n\n"
+                "This option works with patients loaded through Fast Load whose DICOM files are still available.",
+                windowTitle="Add Structures")
+            return
+
+        dialog = _AddStructuresDialog([(label, rois) for label, _, _, rois in candidates])
+        if not dialog.exec_():
+            return
+        missing = []
+        qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
+        try:
+            for (label, node, path, _), numbers in zip(candidates, dialog.selection):
+                if numbers:
+                    not_loaded = self.logic.addStructures(node, path, numbers)
+                    missing += [f"{label}: {name}" for name in not_loaded]
+        except Exception as e:
+            logging.exception("Add Structures failed")
+            qt.QApplication.restoreOverrideCursor()
+            slicer.util.errorDisplay(f"Could not add the structures:\n{str(e)}", windowTitle="Add Structures")
+            return
+        qt.QApplication.restoreOverrideCursor()
+        slicer.util.showStatusMessage("Structures added.")
+        self._warnMissingStructures(missing)
 
     def _offerRemoveOtherPatients(self, shNode, keep_patient_id, patients_dict):
         """Con varios pacientes en la escena, ofrece borrar los demás (y sus resultados) de la memoria.
@@ -932,235 +1121,14 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
     # ====================================================================================================================
     # FUNCIONES CONECTADAS
     # ==================================================================================================================
-    def onAutoDetectStudies(self):
-        slicer.util.showStatusMessage("Scanning DICOM database...")
-        slicer.app.processEvents()
-
-        # =======================================================
-        # PASO 0: LIMPIEZA GLOBAL Y REINICIO DE UI
-        # =======================================================
-        all_scene_nodes = list(slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")) + list(
-            slicer.util.getNodesByClass("vtkMRMLSegmentationNode"))
-
-        for node in all_scene_nodes:
-            node.RemoveAttribute("RadReirradiationRole")
-            node.RemoveAttribute("VolumeType")
-
-        # Restauramos la interfaz al modo estricto por defecto
-        self._setSelectorsMode("STRICT")
-        self.rt1_groupBox.setTitle("RT1: Previous Treatment (Moving)")
-        self.rt2_groupBox.setTitle("RT2: Current Plan (Fixed)")
-
-        shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
-        all_volumes = slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")
-
-        # =======================================================
-        # PASO 1: Identificar pacientes
-        # =======================================================
-        patients_dict = {}
-        for volume in all_volumes:
-            item_id = shNode.GetItemByDataNode(volume)
-            if item_id:
-                patient_id = shNode.GetItemAncestorAtLevel(item_id,
-                                                           slicer.vtkMRMLSubjectHierarchyConstants.GetDICOMLevelPatient())
-                if patient_id and patient_id != 0:
-                    if patient_id not in patients_dict:
-                        patients_dict[patient_id] = shNode.GetItemName(patient_id)
-
-        if not patients_dict:
-            slicer.util.warningDisplay("No DICOM patients found in the scene.")
-            return
-
-        target_patient_id = None
-
-        # =======================================================
-        # PASO 2: Resolver múltiples pacientes
-        # =======================================================
-        if len(patients_dict) > 1:
-            patient_names = list(patients_dict.values())
-            selected_name = qt.QInputDialog.getItem(None, "Multiple Patients", "Select patient:", patient_names, 0,
-                                                    False)
-            if not selected_name: return
-            for pid, pname in patients_dict.items():
-                if pname == selected_name:
-                    target_patient_id = pid
-                    break
-            if self._offerRemoveOtherPatients(shNode, target_patient_id, patients_dict):
-                all_volumes = slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")
-        else:
-            target_patient_id = list(patients_dict.keys())[0]
-
-        # Guardamos el nombre del paciente para usarlo en la UI
-        patient_name = patients_dict[target_patient_id]
-
-        # =======================================================
-        # PASO 3: Recolectar estudios SOLO del paciente seleccionado
-        # =======================================================
-        studies_dict = {}
-        for volume in all_volumes:
-            item_id = shNode.GetItemByDataNode(volume)
-            if item_id:
-                patient_id = shNode.GetItemAncestorAtLevel(item_id,
-                                                           slicer.vtkMRMLSubjectHierarchyConstants.GetDICOMLevelPatient())
-                if patient_id == target_patient_id:
-                    study_item_id = shNode.GetItemAncestorAtLevel(item_id,
-                                                                  slicer.vtkMRMLSubjectHierarchyConstants.GetDICOMLevelStudy())
-                    if study_item_id:
-                        study_date = shNode.GetItemAttribute(study_item_id, 'DICOM.StudyDate')
-                        if study_date and study_item_id not in studies_dict:
-                            studies_dict[study_item_id] = study_date
-
-        # =======================================================
-        # PASO 3.1: CASO ESPECIAL - UN SOLO ESTUDIO
-        # =======================================================
-        if len(studies_dict) < 2:
-            single_study_id = list(studies_dict.keys())[0]
-            single_date = studies_dict[single_study_id]
-
-            manual_override = slicer.util.confirmOkCancelDisplay(
-                f"Only one study was detected. ({single_date}) for the patient/data set '{patient_name}'.\n\n"
-                "This occurs with exports or plan consolidations on the same date..\n\n"
-                "Do you want to unlock the selectors to assign the files manually?",
-                windowTitle="Manual Mode"
-            )
-
-            if manual_override:
-                self._tagNodesForManualMode(shNode, single_study_id)
-                self._setSelectorsMode("MANUAL")
-
-                fmt_date = f"{single_date[:4]}-{single_date[4:6]}-{single_date[6:]}" if single_date and len(
-                    single_date) == 8 else "Unknown"
-
-                # NUEVO: Título con Nombre + Fecha para un solo estudio
-                self.rt1_groupBox.setTitle(
-                    f"RT1: Previous Treatment (Moving)  [ {patient_name} | Date: {fmt_date} | MANUAL ]")
-                self.rt2_groupBox.setTitle(f"RT2: Current Plan (Fixed)  [ {patient_name} | Date: {fmt_date} | MANUAL ]")
-
-                slicer.util.showStatusMessage("Manual selection mode unlocked. Please assign the files..")
-            return
-
-        sorted_studies = sorted(studies_dict.items(), key=lambda x: x[1])
-
-        def format_dicom_date(d):
-            return f"{d[:4]}-{d[4:6]}-{d[6:]}" if d and len(d) == 8 else (d or "Unknown")
-
-        # =======================================================
-        # PASO 3.5: Resolver múltiples fechas (Más de 2 estudios)
-        # =======================================================
-        if len(sorted_studies) > 2:
-            dialog = qt.QDialog()
-            dialog.setWindowTitle("Multiple Studies Detected")
-            dialog.setMinimumWidth(350)
-            layout = qt.QFormLayout(dialog)
-            layout.addRow(qt.QLabel("This patient has multiple studies.\nPlease select the dates to compare:"))
-
-            rt1_combo = qt.QComboBox()
-            rt2_combo = qt.QComboBox()
-
-            for study_id, raw_date in sorted_studies:
-                formatted_date = format_dicom_date(raw_date)
-                rt1_combo.addItem(formatted_date, study_id)
-                rt2_combo.addItem(formatted_date, study_id)
-
-            rt1_combo.setCurrentIndex(0)
-            rt2_combo.setCurrentIndex(len(sorted_studies) - 1)
-
-            layout.addRow("RT1 (Previous):", rt1_combo)
-            layout.addRow("RT2 (Current):", rt2_combo)
-
-            buttonBox = qt.QDialogButtonBox()
-            okButton = qt.QPushButton("OK")
-            okButton.setDefault(True)
-            cancelButton = qt.QPushButton("Cancel")
-
-            buttonBox.addButton(okButton, qt.QDialogButtonBox.AcceptRole)
-            buttonBox.addButton(cancelButton, qt.QDialogButtonBox.RejectRole)
-            layout.addRow("", buttonBox)
-
-            buttonBox.accepted.connect(dialog.accept)
-            buttonBox.rejected.connect(dialog.reject)
-
-            if not dialog.exec_():
-                slicer.util.showStatusMessage("Study selection cancelled.")
-                return
-
-            prev_study_id = rt1_combo.currentData
-            curr_study_id = rt2_combo.currentData
-
-            if prev_study_id == curr_study_id:
-                slicer.util.warningDisplay(
-                    "RT1 and RT2 cannot be the same date in automatic mode. Operation cancelled..")
-                return
-
-            prev_date_raw = studies_dict[prev_study_id]
-            curr_date_raw = studies_dict[curr_study_id]
-
-            if prev_date_raw > curr_date_raw:
-                if not slicer.util.confirmYesNoDisplay(
-                        f"RT1 (Previous) date {format_dicom_date(prev_date_raw)} is later than "
-                        f"RT2 (Current) date {format_dicom_date(curr_date_raw)}.\n\nContinue anyway?",
-                        windowTitle="Check Study Dates"):
-                    return
-        else:
-            prev_study_id, prev_date_raw = sorted_studies[0]
-            curr_study_id, curr_date_raw = sorted_studies[-1]
-
-        # =======================================================
-        # PASO 4: Ordenar, Etiquetar y Asignar
-        # (Fuera del if/else: aplica tanto a 2 estudios como a la selección de fechas con 3 o más)
-        # =======================================================
-        prev_date_str = format_dicom_date(prev_date_raw)
-        curr_date_str = format_dicom_date(curr_date_raw)
-
-        self.rt1_groupBox.setTitle(f"RT1: Previous Treatment (Moving)  [ {patient_name} | Date: {prev_date_str} ]")
-        self.rt2_groupBox.setTitle(f"RT2: Current Plan (Fixed)  [ {patient_name} | Date: {curr_date_str} ]")
-
-        self._tagNodesInStudy(shNode, prev_study_id, "PREV")
-        self._tagNodesInStudy(shNode, curr_study_id, "CURR")
-
-        # Asignación de RT1 (Previo)
-        self._autoSelectLatestNode(self.moving_ct_selector)
-        self._autoSelectDoseNode(self.moving_dose_selector, "PREVIOUS (RT1)")  # <-- Motor de seguridad
-        self._autoSelectLatestNode(self.moving_rtstruct_selector)
-
-        # Asignación de RT2 (Actual)
-        self._autoSelectLatestNode(self.fixed_ct_selector)
-        self._autoSelectDoseNode(self.fixed_dose_selector, "CURRENT (RT2)")  # <-- Motor de seguridad
-        self._autoSelectLatestNode(self.fixed_rtstruct_selector)
-
-        self.autoSelectLatestRTStruct()
-        slicer.util.showStatusMessage(f"Data isolated for patient: {patient_name}")
-    #===============================================================================================================
-    def _autoSelectDoseNode(self, selector, study_type):
-        """
-        Regla de seguridad clínica (Fail-Safe):
-        Asigna la dosis automáticamente si hay solo 1. Si hay múltiples (Boost),
-        fuerza la selección manual para evitar intercambios accidentales.
-        """
-        import slicer
-        node_count = selector.nodeCount()
-
-        if node_count == 1:
-            # Solo hay un plan, lo asignamos con seguridad
-            selector.setCurrentNodeIndex(0)
-        elif node_count > 1:
-            # Hay un plan base y un boost (o más). Bloqueamos la auto-asignación.
-            selector.setCurrentNode(None)
-
-            # Alerta al usuario
-            slicer.util.warningDisplay(
-                f"Attention: Detected {node_count} RTDOSE files in {study_type}.\n\n"
-                "To ensure clinical safety, the algorithm will NOT automatically assign the dose.\n"
-                "Please open the menu and manually select which one is the Base Dose and which one is the Boost.",
-                windowTitle="Safety Validation: Multiple Doses"
-            )
-        else:
-            selector.setCurrentNode(None)
     # ==========================================================
     # FUNCIONES AUXILIARES PARA EL MODO MANUAL INTELIGENTE
     # ==========================================================
     def _setSelectorsMode(self, mode):
-        """Alterna los filtros de la interfaz entre el modo estricto (por fechas) y el manual (por tipo de archivo)"""
+        """Filters of the Panel 1 selectors:
+        STRICT: only the nodes that Fast Load assigned to each role.
+        MANUAL: any node of the right type (CT, dose, structures).
+        OPEN:   any volume or segmentation, for data without DICOM information."""
         # Limpiar atributos actuales
         selectors = [
             (self.moving_ct_selector, "vtkMRMLScalarVolumeNode"),
@@ -1174,6 +1142,10 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         for selector, node_type in selectors:
             selector.removeAttribute(node_type, "RadReirradiationRole")
             selector.removeAttribute(node_type, "VolumeType")
+        for selector in (self.moving_boost_dose_selector, self.fixed_boost_dose_selector):
+            selector.removeAttribute("vtkMRMLScalarVolumeNode", "VolumeType")
+            if mode != "OPEN":
+                selector.addAttribute("vtkMRMLScalarVolumeNode", "VolumeType", "DOSE")
 
         if mode == "STRICT":
             self.moving_ct_selector.addAttribute("vtkMRMLScalarVolumeNode", "RadReirradiationRole", "PREV_CT")
@@ -1194,168 +1166,156 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self.fixed_dose_selector.addAttribute("vtkMRMLScalarVolumeNode", "VolumeType", "DOSE")
             self.fixed_rtstruct_selector.addAttribute("vtkMRMLSegmentationNode", "VolumeType", "RS")
 
-    def _tagNodesForManualMode(self, shNode, study_item_id):
-        """Inyecta una etiqueta genérica a todos los archivos de un estudio para proteger su modalidad (CT vs DOSE)"""
-        children = vtk.vtkIdList()
-        shNode.GetItemChildren(study_item_id, children, True)
-
-        for i in range(children.GetNumberOfIds()):
-            child_id = children.GetId(i)
-            data_node = shNode.GetItemDataNode(child_id)
-            if data_node:
-                if data_node.IsA("vtkMRMLScalarVolumeNode"):
-                    node_name = data_node.GetName().upper()
-                    if "DOSE" in node_name:
-                        data_node.SetAttribute("VolumeType", "DOSE")
-                    else:
-                        data_node.SetAttribute("VolumeType", "CT")
-                elif data_node.IsA("vtkMRMLSegmentationNode"):
-                    data_node.SetAttribute("VolumeType", "RS")
-
-    def _tagNodesInStudy(self, shNode, study_item_id, role_prefix):
-        """Inyecta el rol combinado de Estudio y Modalidad (ej. PREV_CT) Y la etiqueta para los Boosts."""
-        children = vtk.vtkIdList()
-        shNode.GetItemChildren(study_item_id, children, True)
-
-        for i in range(children.GetNumberOfIds()):
-            child_id = children.GetId(i)
-            data_node = shNode.GetItemDataNode(child_id)
-            if data_node:
-                # 1. Si es un volumen (CT o Dosis)
-                if data_node.IsA("vtkMRMLScalarVolumeNode"):
-                    node_name = data_node.GetName().upper()
-                    if "DOSE" in node_name:
-                        data_node.SetAttribute("RadReirradiationRole", f"{role_prefix}_DOSE")
-                        data_node.SetAttribute("VolumeType", "DOSE")  # <-- FIX: Necesario para el Boost
-                    else:
-                        data_node.SetAttribute("RadReirradiationRole", f"{role_prefix}_CT")
-                        data_node.SetAttribute("VolumeType", "CT")  # <-- FIX: Etiqueta de respaldo
-
-                # 2. Si es una estructura (RTSTRUCT)
-                elif data_node.IsA("vtkMRMLSegmentationNode"):
-                    data_node.SetAttribute("RadReirradiationRole", f"{role_prefix}_RS")
-                    data_node.SetAttribute("VolumeType", "RS")  # <-- FIX: Etiqueta de respaldo
-
-    def _autoSelectLatestNode(self, selector):
-        """Obliga al selector a escoger el último elemento de la lista (suele ser el más reciente o la iteración final)."""
-        node_count = selector.nodeCount()
-        if node_count > 0:
-            selector.setCurrentNodeIndex(node_count - 1)
-
-    def onManualLoadClicked(self):
-        """Habilita la asignación manual validando previamente al paciente."""
-        import qt
-        import slicer
-        import vtk
-
-        slicer.util.showStatusMessage("Initializing Manual Load Mode...")
-        slicer.app.processEvents()
-
-        # =======================================================
-        # PASO 0: LIMPIEZA GLOBAL Y REINICIO DE UI
-        # =======================================================
-        all_scene_nodes = list(slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")) + list(
-            slicer.util.getNodesByClass("vtkMRMLSegmentationNode"))
-
-        for node in all_scene_nodes:
-            node.RemoveAttribute("RadReirradiationRole")
-            node.RemoveAttribute("VolumeType")
-
-        if hasattr(self, '_setSelectorsMode'):
-            self._setSelectorsMode("STRICT")
-
-        self.rt1_groupBox.setTitle("RT1: Previous Treatment (Moving)")
-        self.rt2_groupBox.setTitle("RT2: Current Plan (Fixed)")
-
+    @staticmethod
+    def _isDoseVolume(node):
+        if node.GetAttribute("DicomRtImport.DoseVolume") or node.GetAttribute("DICOM.Modality") == "RTDOSE":
+            return True
+        # The DICOM modality wins over the name: a "Low Dose CT" is not a dose
         shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
-        all_volumes = slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")
+        item_id = shNode.GetItemByDataNode(node)
+        modality = shNode.GetItemAttribute(item_id, "DICOM.Modality") if item_id else ""
+        if modality:
+            return modality == "RTDOSE"
+        return "DOSE" in node.GetName().upper()
 
-        # =======================================================
-        # PASO 1: Identificar pacientes en la escena
-        # =======================================================
-        patients_dict = {}
-        for volume in all_volumes:
-            item_id = shNode.GetItemByDataNode(volume)
-            if item_id:
-                patient_id = shNode.GetItemAncestorAtLevel(item_id,
-                                                           slicer.vtkMRMLSubjectHierarchyConstants.GetDICOMLevelPatient())
-                if patient_id and patient_id != 0:
-                    if patient_id not in patients_dict:
-                        patients_dict[patient_id] = shNode.GetItemName(patient_id)
+    def _updateDoseInputs(self, *args):
+        """Marks the volumes that can be used as dose in the calculation: the ones recognized as doses and the ones
+        that the user assigned as dose in Panel 1 (e.g. data without DICOM information)."""
+        assigned = [self.moving_dose_selector.currentNode(), self.fixed_dose_selector.currentNode()]
+        for node in slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode"):
+            is_input = node in assigned or self._isDoseVolume(node)
+            if is_input and not node.GetAttribute(self.logic.DOSE_INPUT_ATTRIBUTE):
+                node.SetAttribute(self.logic.DOSE_INPUT_ATTRIBUTE, "True")
+            elif not is_input and node.GetAttribute(self.logic.DOSE_INPUT_ATTRIBUTE):
+                node.RemoveAttribute(self.logic.DOSE_INPUT_ATTRIBUTE)
 
-        if not patients_dict:
-            slicer.util.warningDisplay("No DICOM patients found in the scene.")
+    def _getBoost(self, course):
+        """Boost dose and fractions of a course for the calculation, or (None, 0) if its boost box is not checked.
+        A checked boost is never left out silently: if something is missing the calculation stops."""
+        if course == "RT1":
+            checkbox, selector, spinbox, base_selector = (self.boost_a_checkbox, self.moving_boost_dose_selector,
+                                                          self.fractions_boost_a_spinbox, self.moving_dose_selector)
+        else:
+            checkbox, selector, spinbox, base_selector = (self.boost_b_checkbox, self.fixed_boost_dose_selector,
+                                                          self.fractions_boost_b_spinbox, self.fixed_dose_selector)
+        if not checkbox.isChecked():
+            return None, 0
+        boost_node = selector.currentNode()
+        if boost_node is None:
+            raise ValueError(f"The {course} boost is checked but no boost dose is selected in Panel 1.")
+        if self._isAssignedAsCt(boost_node):
+            raise ValueError(f"A CT is selected as the {course} boost dose. Check Panel 1.")
+        if boost_node == base_selector.currentNode():
+            raise ValueError(f"The {course} base dose and boost dose are the same volume. Check Panel 1.")
+        if spinbox.value <= 0:
+            raise ValueError(f"The {course} boost has 0 fractions. Enter the boost fractions in Panel 1, "
+                             "or uncheck the boost if it must not be added.")
+        # RT1 is moved by the registration, so its boost must have been moved with it
+        if course == "RT1" and self.dose_a_selector.currentNode() != self.moving_dose_selector.currentNode():
+            if self._hidden_boost_a_node is None or self._registered_boost_a_node != boost_node:
+                raise ValueError("The RT1 boost was added or changed after the registration. "
+                                 "Run the registration again to align it.")
+            boost_node = self._hidden_boost_a_node
+        return boost_node, spinbox.value
+
+    def _isAssignedAsCt(self, node):
+        return node is not None and node in (self.moving_ct_selector.currentNode(), self.fixed_ct_selector.currentNode())
+
+    def onManualLoadClicked(self, *args):
+        """Backup loading method: the user assigns by hand any data that is already in the scene."""
+        nodes = (list(slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode"))
+                 + list(slicer.util.getNodesByClass("vtkMRMLSegmentationNode")))
+        if not nodes:
+            self._offerManualLoad("There is no data in the scene.")
             return
 
-        target_patient_id = None
+        # DICOM patient of each node (0: no DICOM information)
+        shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
+        patient_level = slicer.vtkMRMLSubjectHierarchyConstants.GetDICOMLevelPatient()
+        owners = {}
+        patients = {}
+        for node in nodes:
+            item_id = shNode.GetItemByDataNode(node)
+            patient_id = shNode.GetItemAncestorAtLevel(item_id, patient_level) if item_id else 0
+            owners[node.GetID()] = patient_id
+            if patient_id:
+                patients[patient_id] = shNode.GetItemName(patient_id)
 
-        # =======================================================
-        # PASO 2: Resolver selección si hay múltiples pacientes
-        # =======================================================
-        if len(patients_dict) > 1:
-            patient_names = list(patients_dict.values())
-            selected_name = qt.QInputDialog.getItem(None, "Manual Mode", "Select patient to load manually:",
-                                                    patient_names, 0, False)
-            if not selected_name: return
-            for pid, pname in patients_dict.items():
-                if pname == selected_name:
-                    target_patient_id = pid
-                    break
-            if self._offerRemoveOtherPatients(shNode, target_patient_id, patients_dict):
-                all_volumes = slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode")
-        else:
-            target_patient_id = list(patients_dict.keys())[0]
+        selected = set(patients)
+        if len(patients) > 1:
+            ids = list(patients)
+            # Numbered, because the same person can appear twice with the same name and different IDs
+            options = [f"{i}. {patients[pid]}" for i, pid in enumerate(ids, 1)]
+            options.append("All of them (same person with different patient IDs)")
+            choice = qt.QInputDialog.getItem(None, "Manual-match", "Select the patient to assign manually:",
+                                             options, 0, False)
+            if not choice:
+                return
+            index = options.index(choice)
+            if index < len(ids):
+                selected = {ids[index]}
+                if self._offerRemoveOtherPatients(shNode, ids[index], patients):
+                    nodes = (list(slicer.util.getNodesByClass("vtkMRMLScalarVolumeNode"))
+                             + list(slicer.util.getNodesByClass("vtkMRMLSegmentationNode")))
 
-        # =======================================================
-        # PASO 3: Etiquetar recursivamente todos los nodos del paciente
-        # =======================================================
-        children = vtk.vtkIdList()
-        shNode.GetItemChildren(target_patient_id, children, True)
+        self._manual_patient_name = None  # No title updates while the selectors change
+        for node in nodes:
+            node.RemoveAttribute("RadReirradiationRole")
+            node.RemoveAttribute("VolumeType")
+            owner = owners[node.GetID()]
+            # Data without a patient (e.g. an external Monte Carlo dose) is offered too, except our own results
+            is_result = (node == getattr(self, "eqd2_node", None)
+                         or any(tag in node.GetName().upper() for tag in ("_RESAMPLED", "EQD2")))
+            if owner in selected or (not owner and not is_result):
+                if node.IsA("vtkMRMLSegmentationNode"):
+                    volume_type = "RS"
+                else:
+                    volume_type = "DOSE" if self._isDoseVolume(node) else "CT"
+                node.SetAttribute("VolumeType", volume_type)
+        # Without DICOM information the volume type is only a guess, so nothing is filtered out
+        self._setSelectorsMode("MANUAL" if patients else "OPEN")
 
-        for i in range(children.GetNumberOfIds()):
-            child_id = children.GetId(i)
-            data_node = shNode.GetItemDataNode(child_id)
-            if data_node:
-                # Si es un volumen (CT o DOSIS)
-                if data_node.IsA("vtkMRMLScalarVolumeNode"):
-                    node_name = data_node.GetName().upper()
-                    if "DOSE" in node_name:
-                        data_node.SetAttribute("VolumeType", "DOSE")
-                    else:
-                        data_node.SetAttribute("VolumeType", "CT")
-                # Si es una segmentación
-                elif data_node.IsA("vtkMRMLSegmentationNode"):
-                    data_node.SetAttribute("VolumeType", "RS")
+        # The user assigns everything from scratch
+        for selector in (self.moving_ct_selector, self.moving_dose_selector, self.moving_rtstruct_selector,
+                         self.fixed_ct_selector, self.fixed_dose_selector, self.fixed_rtstruct_selector):
+            selector.setCurrentNode(None)
 
-        # =======================================================
-        # PASO 4: Desbloquear Interfaz (Filtrado Seguro)
-        # =======================================================
-        # Activamos el modo manual que filtra solo por "VolumeType"
-        if hasattr(self, '_setSelectorsMode'):
-            self._setSelectorsMode("MANUAL")
-
-        patient_name = patients_dict[target_patient_id]
-
-        # Limpiamos los selectores para que el usuario asigne desde cero
-        self.moving_ct_selector.setCurrentNode(None)
-        self.moving_dose_selector.setCurrentNode(None)
-        self.moving_rtstruct_selector.setCurrentNode(None)
-        self.fixed_ct_selector.setCurrentNode(None)
-        self.fixed_dose_selector.setCurrentNode(None)
-        self.fixed_rtstruct_selector.setCurrentNode(None)
-
-        # Actualizamos los títulos para dejar claro el estado de la UI
-        self.rt1_groupBox.setTitle(f"RT1: Previous Treatment (Moving)  [ {patient_name} | MANUAL ]")
-        self.rt2_groupBox.setTitle(f"RT2: Current Plan (Fixed)  [ {patient_name} | MANUAL ]")
-
-        # Cargar set de estructuras en el selector automaticamente
+        self._manual_patient_name = " / ".join(patients[pid] for pid in patients if pid in selected) or "No DICOM patient"
+        self._updateManualTitles()
         self.autoSelectLatestRTStruct()
-        slicer.util.showStatusMessage(f"Manual mode unlocked for: {patient_name}. Please assign files.")
+        slicer.util.showStatusMessage(f"Manual mode unlocked for: {self._manual_patient_name}. Please assign files.")
+
+    def _getStudyDate(self, *nodes):
+        """Study date (YYYYMMDD) of the first node that has one, or ''."""
+        shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
+        study_level = slicer.vtkMRMLSubjectHierarchyConstants.GetDICOMLevelStudy()
+        for node in nodes:
+            item_id = shNode.GetItemByDataNode(node) if node else 0
+            study_id = shNode.GetItemAncestorAtLevel(item_id, study_level) if item_id else 0
+            date = shNode.GetItemAttribute(study_id, 'DICOM.StudyDate') if study_id else ""
+            if date:
+                return date
+        return ""
+
+    def _updateManualTitles(self, *args):
+        """Shows patient and study dates of the manual selection. The PDF report reads the dates from these titles."""
+        if self._manual_patient_name is None:
+            return
+        prev = self._getStudyDate(self.moving_dose_selector.currentNode(), self.moving_ct_selector.currentNode())
+        curr = self._getStudyDate(self.fixed_dose_selector.currentNode(), self.fixed_ct_selector.currentNode())
+        name = self._manual_patient_name
+        warning = " | CHECK: later than RT2" if prev and curr and prev > curr else ""
+        self.rt1_groupBox.setTitle(
+            f"RT1: Previous Treatment (Moving)  [ {name} | Date: {_formatDicomDate(prev)}{warning} | MANUAL ]")
+        self.rt2_groupBox.setTitle(
+            f"RT2: Current Plan (Fixed)  [ {name} | Date: {_formatDicomDate(curr)} | MANUAL ]")
 
     def onCenterButtonClicked(self):
 
-        self.onHideAllStructures()
-        slicer.util.showStatusMessage("Structures Hidden for a clean start.")
+        # A normal DICOM load brings every structure of the RTSTRUCT, so they are hidden for a clean start.
+        # With Fast Load the user already chose the structures, so their visibility is kept.
+        self._setStructuresVisible(
+            [n for n in slicer.util.getNodesByClass("vtkMRMLSegmentationNode") if not self._isFastLoaded(n)], False)
         # SEGURIDAD: Limpiar interfaz ANTES de hacer cualquier cálculo
         self.resetResultsDisplay()
 
@@ -1431,6 +1391,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
             self.updateManualTransform(0, 0, 0)
             moving_ct.SetAndObserveTransformNodeID(self.manual_transform_node.GetID())
+            self._attachPreviousStructuresToManualAlignment()
 
             slicer.util.setSliceViewerLayers(background=fixed_ct, foreground=moving_ct, foregroundOpacity=0.5)
             slicer.modules.markups.logic().JumpSlicesToLocation(cf[0], cf[1], cf[2], True)
@@ -1608,15 +1569,13 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             # ==========================================================
             dose_a_node = self.dose_a_selector.currentNode()
             dose_b_node = self.dose_b_selector.currentNode()
+            if self._isAssignedAsCt(dose_a_node) or self._isAssignedAsCt(dose_b_node):
+                raise ValueError("A CT is selected as dose. Check the doses in Panel 2.")
             fx_a = self.fractions_a_spinbox.value
             fx_b = self.fractions_b_spinbox.value
 
-            # NUEVO: Extracción silenciosa de los Boosts desde la memoria interna
-            boost_a_node = getattr(self, '_hidden_boost_a_node', None)
-            fx_boost_a = self.fractions_boost_a_spinbox.value if hasattr(self, 'fractions_boost_a_spinbox') else 0
-
-            boost_b_node = getattr(self, '_hidden_boost_b_node', None)
-            fx_boost_b = self.fractions_boost_b_spinbox.value if hasattr(self, 'fractions_boost_b_spinbox') else 0
+            boost_a_node, fx_boost_a = self._getBoost("RT1")
+            boost_b_node, fx_boost_b = self._getBoost("RT2")
 
             custom_name = ""
             if hasattr(self, 'output_name_input'):
@@ -1764,6 +1723,9 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         if moving_node and moving_node.currentNode():
             moving_node.currentNode().SetAttribute("RadReirradiationUse", "True")
 
+        self._updatePreviousContours()
+        self._updateVisibilityButtons()
+
     def onRegisterButton(self):
 
         fixed_ct = self.fixed_ct_selector.currentNode()
@@ -1794,6 +1756,11 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         if not fixed_ct or not moving_ct or not moving_dose:
             slicer.util.errorDisplay("Please select the two CTs and the Dose you wish to align.",
                                      windowTitle="Data is missing")
+            return
+
+        if any(self._isAssignedAsCt(dose) for dose in (moving_dose, fixed_dose, boost_rt1_node)):
+            slicer.util.errorDisplay("The same volume is assigned as CT and as dose. Check the selection in Panel 1.",
+                                     windowTitle="Check the Doses")
             return
 
         # =======================================================
@@ -1850,9 +1817,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 if display_node:
                     display_node.SetVisibility(True)
                     display_node.SetVisibility2D(True)
-                    display_node.SetVisibility2DFill(False)
-                    display_node.SetVisibility2DOutline(True)
-                    display_node.SetSliceIntersectionThickness(3)
+                    self._applyPreviousStructuresStyle(moving_rtstruct)
 
                 # C. MAGIA PARA EL DVH: Renombrar los segmentos internos
                 segmentation = moving_rtstruct.GetSegmentation()
@@ -1873,16 +1838,13 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             # =======================================================
             # 3. MAGIA UX: Asignación al Paso 2 (Panel Resampled)
             # =======================================================
+            self._updateDoseInputs()  # The selectors only accept volumes marked as dose
             self.dose_a_selector.setCurrentNode(aligned_dose_node)
             self.dose_b_selector.setCurrentNode(fixed_dose)
 
-            # NUEVO: Guardamos los nodos de boost remuestreados en la memoria interna (Invisibles en UI)
+            # Resampled RT1 boost (not shown in the UI) and the boost it was made from
             self._hidden_boost_a_node = aligned_boost_node
-
-            self._hidden_boost_b_node = None
-            if hasattr(self, 'fixed_boost_dose_selector') and hasattr(self, 'boost_b_checkbox'):
-                if self.boost_b_checkbox.isChecked():
-                    self._hidden_boost_b_node = self.fixed_boost_dose_selector.currentNode()
+            self._registered_boost_a_node = boost_rt1_node
 
             # Restaurar la estructura que el usuario estaba visualizando
             if estructura_visualizacion_activa:
@@ -1913,55 +1875,121 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 # =======================================================
                 # 3. MAGIA LÓGICA: ¿Es la estructura fija o la móvil?
                 # =======================================================
-                if node.GetTransformNodeID():
-                    # Opción A: Tiene transformación (Es RS PREVIOUS registrada)
-                    # La hacemos hueca y con bordes gruesos
-                    display_node.SetVisibility2DFill(False)
-                    display_node.SetVisibility2DOutline(True)
-                    display_node.SetSliceIntersectionThickness(3)
-                    slicer.util.showStatusMessage("Showing Registered Moving Structures (Outline)")
+                if node.GetTransformNodeID() or node == self._previousStructures():
+                    # RT1: hollow contours, dashed when possible
+                    self._applyPreviousStructuresStyle(node)
+                    slicer.util.showStatusMessage("Showing Previous Structures (Outline)")
                 else:
-                    # Opción B: No tiene transformación (Es RS CURRENT fija)
-                    # Le damos el aspecto clínico estándar de Slicer (relleno transparente)
-                    display_node.SetVisibility2DFill(True)
-                    display_node.SetOpacity2DFill(0.3)
-                    display_node.SetOpacity2DOutline(1.0)
-                    display_node.SetSliceIntersectionThickness(1)
-                    slicer.util.showStatusMessage("Showing Base Fixed Structures (Filled)")
+                    # RT2: solid contours without fill
+                    self._applyCurrentStructuresStyle(node)
+                    slicer.util.showStatusMessage("Showing Current Structures (Solid contours)")
 
         else:
             # Si se selecciona "None", vaciamos la tabla
             self.segments_table.setSegmentationNode(None)
 
-    def onShowAllStructures(self):
-        slicer.util.showStatusMessage("Showing all structures...")
-        slicer.app.processEvents()
-
-        segmentation_nodes = slicer.util.getNodesByClass("vtkMRMLSegmentationNode")
+    def _setStructuresVisible(self, segmentation_nodes, visible):
         for node in segmentation_nodes:
             display_node = node.GetDisplayNode()
             if display_node:
-                # 1. Mantiene el contenedor padre encendido
+                # The parent node stays on (the segments table needs it); only the segments change
                 display_node.SetVisibility(True)
-                # 2. Enciende absolutamente todos los segmentos
-                display_node.SetAllSegmentsVisibility(True)
+                display_node.SetAllSegmentsVisibility(visible)
 
-        slicer.util.showStatusMessage("All structures are now visible")
+    _STRUCTURE_GROUPS = {"ALL": "All Structures", "RT1": "RT1 (Previous)", "RT2": "RT2 (Current)"}
 
-    def onHideAllStructures(self):
-        slicer.util.showStatusMessage("Hiding all structures...")
-        slicer.app.processEvents()
+    def _structureGroupNodes(self, key):
+        if key == "ALL":
+            return list(slicer.util.getNodesByClass("vtkMRMLSegmentationNode"))
+        node = (self.moving_rtstruct_selector if key == "RT1" else self.fixed_rtstruct_selector).currentNode()
+        return [node] if node else []
 
-        segmentation_nodes = slicer.util.getNodesByClass("vtkMRMLSegmentationNode")
+    @staticmethod
+    def _anyStructureVisible(segmentation_nodes):
         for node in segmentation_nodes:
             display_node = node.GetDisplayNode()
-            if display_node:
-                # 1. Mantiene el contenedor padre encendido (vital para la tabla)
-                display_node.SetVisibility(True)
-                # 2. Apaga absolutamente todos los segmentos
-                display_node.SetAllSegmentsVisibility(False)
+            if display_node and display_node.GetVisibility():
+                segmentation = node.GetSegmentation()
+                if any(display_node.GetSegmentVisibility(segmentation.GetNthSegmentID(i))
+                       for i in range(segmentation.GetNumberOfSegments())):
+                    return True
+        return False
 
-        slicer.util.showStatusMessage("All structures are now hidden")
+    def onToggleStructures(self, key):
+        """Hides the structures of the group if any of them is visible; otherwise shows them all."""
+        nodes = self._structureGroupNodes(key)
+        visible = not self._anyStructureVisible(nodes)
+        self._setStructuresVisible(nodes, visible)
+        self._updateVisibilityButtons()
+        slicer.util.showStatusMessage(f"{self._STRUCTURE_GROUPS[key]}: {'visible' if visible else 'hidden'}")
+
+    def _updateVisibilityButtons(self, caller=None, event=None):
+        """Each button shows the action it will do. The eye icons of the table also change the state."""
+        if not hasattr(self, 'visibility_buttons'):
+            return
+        display_nodes = [n.GetDisplayNode() for n in self._structureGroupNodes("ALL") if n.GetDisplayNode()]
+        if display_nodes != self._observed_display_nodes:
+            for display_node in self._observed_display_nodes:
+                self.removeObserver(display_node, vtk.vtkCommand.ModifiedEvent, self._updateVisibilityButtons)
+            for display_node in display_nodes:
+                self.addObserver(display_node, vtk.vtkCommand.ModifiedEvent, self._updateVisibilityButtons)
+            self._observed_display_nodes = display_nodes
+        for key, button in self.visibility_buttons.items():
+            nodes = self._structureGroupNodes(key)
+            hide = self._anyStructureVisible(nodes)
+            button.setText(f"{'Hide' if hide else 'Show'} {self._STRUCTURE_GROUPS[key]}")
+            color = "#bdc3c7" if not nodes else ("#34495e" if hide else "#27ae60")
+            button.setStyleSheet(f"background-color: {color}; color: white; padding: 5px;")
+            button.setEnabled(bool(nodes))
+
+    def _isFastLoaded(self, segmentation_node):
+        return bool(segmentation_node.GetAttribute(self.logic.STRUCT_UID_ATTRIBUTE))
+
+    def _previousStructures(self):
+        """RT1 structure set, or None if it is missing or also assigned to RT2."""
+        node = self.moving_rtstruct_selector.currentNode()
+        return node if node and node != self.fixed_rtstruct_selector.currentNode() else None
+
+    def _applyPreviousStructuresStyle(self, node):
+        """Hollow contours that tell RT1 structures apart from RT2 ones."""
+        display_node = node.GetDisplayNode()
+        if display_node:
+            dashed = self._dashed_contours.isActive(node)
+            display_node.SetVisibility2DFill(False)
+            # The dashed contours replace the solid outline of Slicer
+            display_node.SetVisibility2DOutline(not dashed)
+            # Without dashes, a thicker line is what tells RT1 apart
+            display_node.SetSliceIntersectionThickness(2 if dashed else 4)
+
+    def _applyCurrentStructuresStyle(self, node):
+        """Solid contours without fill for RT2."""
+        display_node = node.GetDisplayNode()
+        if display_node:
+            display_node.SetVisibility2DFill(False)
+            display_node.SetVisibility2DOutline(True)
+            display_node.SetOpacity2DOutline(1.0)
+            display_node.SetSliceIntersectionThickness(2)
+
+    def _updatePreviousContours(self):
+        if not hasattr(self, '_dashed_contours'):
+            return  # The interface is still being built
+        node = self._previousStructures()
+        self._dashed_contours.setNode(node)
+        if node:
+            self._applyPreviousStructuresStyle(node)
+        current = self.fixed_rtstruct_selector.currentNode()
+        if current:
+            self._applyCurrentStructuresStyle(current)
+
+    def _attachPreviousStructuresToManualAlignment(self):
+        """Moves the RT1 structures together with the RT1 CT during pre-alignment.
+        Registered structures are left untouched: they must stay consistent with the resampled dose."""
+        node = self.moving_rtstruct_selector.currentNode()
+        if (not node or node == self.fixed_rtstruct_selector.currentNode() or not self._isFastLoaded(node)
+                or node.GetName().endswith("_REGISTERED")):
+            return
+        node.SetAndObserveTransformNodeID(self.manual_transform_node.GetID())
+        self._applyPreviousStructuresStyle(node)
 
     def autoSelectLatestRTStruct(self):
         """
@@ -2325,6 +2353,9 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                     curvas_a_dibujar.append({
                         'name': segment_name,
                         'color': color,
+                        # Same convention as the contours: RT1 dashed, RT2 solid
+                        'previous': (segmentation_node == self._previousStructures()
+                                     or segment_name.endswith("_PREV")),
                         'sorted': sorted_values,
                         'total': total_voxels,
                         'max': max_dose,
@@ -2421,12 +2452,15 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             seriesNode.SetMarkerStyle(slicer.vtkMRMLPlotSeriesNode.MarkerStyleNone)
             seriesNode.SetColor(curva['color'][0], curva['color'][1], curva['color'][2])
             seriesNode.SetLineWidth(2)
+            seriesNode.SetLineStyle(slicer.vtkMRMLPlotSeriesNode.LineStyleDash if curva['previous']
+                                    else slicer.vtkMRMLPlotSeriesNode.LineStyleSolid)
 
             plotChartNode.AddAndObservePlotSeriesNodeID(seriesNode.GetID())
 
-        # Tamaño de letra de la leyenda según cuántas estructuras haya
+        # Largest legend font: _fitDvhLegend reduces it if the structures do not fit in the plot view
         n_curvas = len(curvas_a_dibujar)
-        plotChartNode.SetLegendFontSize(14 if n_curvas <= 10 else (12 if n_curvas <= 18 else 10))
+        self._dvh_legend_max_font = 14 if n_curvas <= 10 else 12
+        plotChartNode.SetLegendFontSize(self._dvh_legend_max_font)
 
         # ==========================================================
         # 4. LÍMITES DE NAVEGACIÓN Y ZOOM CLÍNICO
@@ -2455,6 +2489,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
         self.applyDvhLegendStyle()
         self._installDvhWheelZoom()
+        self._onDvhViewResized()  # The plot view gets its final size after the layout change
 
         if dosis_max_global > dosis_limite_eje:
             slicer.util.showStatusMessage(
@@ -2490,10 +2525,67 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             legend.SetInline(mode != 0)
             legend.SetHorizontalAlignment(vtk.vtkChartLegend.RIGHT)
             legend.SetVerticalAlignment(vtk.vtkChartLegend.TOP)
+            self._fitDvhLegend()
             plot_view.scene().SetDirty(True)
             plot_view.update()
         except Exception as e:
             logging.warning(f"Could not set DVH legend position: {e}")
+
+    DVH_LEGEND_MIN_FONT = 6
+
+    @staticmethod
+    def _dvhLegendLayout(n_items, available_height, max_font, min_font, row_height):
+        """Largest font size and padding with which n_items rows fit in the available height.
+        row_height(font) is the height in pixels of a line of text. VTK draws the legend with a height of
+        n_items * (row height + padding) + padding."""
+        for font in range(max_font, min_font - 1, -1):
+            for padding in (5, 3, 1):
+                if n_items * (row_height(font) + padding) + padding <= available_height:
+                    return font, padding
+        return min_font, 1
+
+    def _fitDvhLegend(self):
+        """Adapts the legend to the height of the plot view, so that no structure is cut off."""
+        chart_node = getattr(self, '_dvh_chart_node', None)
+        plot_view = self._getDvhPlotView()
+        if chart_node is None or plot_view is None or not slicer.mrmlScene.IsNodePresent(chart_node):
+            return
+        n_items = chart_node.GetNumberOfPlotSeriesNodes()
+        view_height = plot_view.scene().GetSceneHeight()
+        if n_items < 1 or view_height < 1:
+            return
+        dpi = plot_view.scene().GetRenderer().GetRenderWindow().GetDPI()
+        text_property = vtk.vtkTextProperty()
+        text_property.ShallowCopy(plot_view.chart().GetLegend().GetLabelProperties())
+
+        def row_height(font):
+            text_property.SetFontSize(font)
+            box = [0, 0, 0, 0]
+            # Same reference text that VTK uses to compute the height of the legend rows
+            if vtk.vtkTextRenderer.GetInstance().GetBoundingBox(text_property, "Tgyf", box, dpi):
+                return box[3] - box[2] + 1
+            return 1.4 * font * dpi / 72.0
+
+        # The legend starts below the title of the chart
+        available_height = view_height - 2.5 * chart_node.GetTitleFontSize() * dpi / 72.0
+        font, padding = self._dvhLegendLayout(n_items, available_height, getattr(self, '_dvh_legend_max_font', 12),
+                                              self.DVH_LEGEND_MIN_FONT, row_height)
+        if chart_node.GetLegendFontSize() != font:
+            chart_node.SetLegendFontSize(font)
+        plot_view.chart().GetLegend().SetPadding(padding)
+        # VTK caches the size of the legend and does not notice the font change
+        plot_view.chart().GetLegend().Modified()
+
+    def _onDvhViewResized(self):
+        # Deferred until the plot view has its new size
+        if getattr(self, '_dvh_legend_fit_pending', False):
+            return
+        self._dvh_legend_fit_pending = True
+        qt.QTimer.singleShot(100, self._refitDvhLegend)
+
+    def _refitDvhLegend(self):
+        self._dvh_legend_fit_pending = False
+        self.applyDvhLegendStyle()
 
     def _onDvhChartModified(self, caller=None, event=None):
         # Se difiere para no modificar el nodo dentro de su propio evento de interacción
@@ -3384,6 +3476,203 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
     def __init__(self):
         ScriptedLoadableModuleLogic.__init__(self)
 
+    # ==========================================================
+    # FAST LOAD
+    # ==========================================================
+    STRUCT_UID_ATTRIBUTE = "RadReirradiation.StructureSetUID"
+    ROI_NUMBER_TAG = "DicomRtImport.RoiNumber"  # Segment tag written by SlicerRT
+
+    # Structures that are rarely analyzed but expensive to load. They are only unchecked by default.
+    _BULKY_ROI_TYPES = {"EXTERNAL", "SUPPORT", "DOSE_REGION", "CONTROL", "ISOCENTER", "MARKER", "REGISTRATION",
+                        "FIXATION"}
+    _BULKY_ROI_NAMES = re.compile(
+        r"^(couch|table)|^(body|external|skin|piel|cuerpo|contorno|mesa)([\W_\d].*)?$"
+        r"|(^|[\W_])(couch|ring|rings|anillo|anillos)([\W_\d]|$)", re.IGNORECASE)
+
+    @classmethod
+    def isBulkyStructure(cls, name, roi_type=""):
+        return (roi_type or "").upper() in cls._BULKY_ROI_TYPES or bool(cls._BULKY_ROI_NAMES.search(name.strip()))
+
+    @classmethod
+    def readRoiList(cls, path):
+        """Returns the ROIs of an RTSTRUCT (number, name, bulky) without decoding the contours."""
+        import pydicom
+        ds = pydicom.dcmread(path, force=True, specific_tags=["StructureSetROISequence", "RTROIObservationsSequence"])
+        types = {}
+        for observation in ds.get("RTROIObservationsSequence") or []:
+            if "ReferencedROINumber" in observation:
+                types[int(observation.ReferencedROINumber)] = str(observation.get("RTROIInterpretedType") or "")
+        rois = []
+        for roi in ds.get("StructureSetROISequence") or []:
+            number = int(roi.ROINumber)
+            name = str(roi.get("ROIName") or f"ROI {number}")
+            rois.append({"number": number, "name": name, "bulky": cls.isBulkyStructure(name, types.get(number, ""))})
+        return rois
+
+    @staticmethod
+    def referencedCtSeriesUid(path):
+        """Series UID of the image on which an RTSTRUCT was contoured ('' if not specified)."""
+        import pydicom
+        ds = pydicom.dcmread(path, force=True, specific_tags=["ReferencedFrameOfReferenceSequence"])
+        for frame in ds.get("ReferencedFrameOfReferenceSequence") or []:
+            for study in frame.get("RTReferencedStudySequence") or []:
+                for series in study.get("RTReferencedSeriesSequence") or []:
+                    if series.get("SeriesInstanceUID"):
+                        return str(series.SeriesInstanceUID)
+        return ""
+
+    @staticmethod
+    def writeFilteredStructureSet(source_path, target_path, roi_numbers, new_uids=False):
+        """Writes a copy of an RTSTRUCT that contains only the given ROIs. Contour points are copied unchanged.
+        The source file is never modified."""
+        import pydicom
+        from pydicom.uid import generate_uid
+        keep = {int(n) for n in roi_numbers}
+        ds = pydicom.dcmread(source_path, force=True)
+        for keyword, number_keyword in (("StructureSetROISequence", "ROINumber"),
+                                        ("ROIContourSequence", "ReferencedROINumber"),
+                                        ("RTROIObservationsSequence", "ReferencedROINumber")):
+            if keyword in ds:
+                items = [item for item in getattr(ds, keyword)
+                         if number_keyword in item and int(getattr(item, number_keyword)) in keep]
+                setattr(ds, keyword, pydicom.sequence.Sequence(items))
+        if new_uids:
+            # Prevents a clash in the subject hierarchy with the structure set that is already loaded
+            ds.SeriesInstanceUID = generate_uid()
+            ds.SOPInstanceUID = generate_uid()
+            if getattr(ds, "file_meta", None) and "MediaStorageSOPInstanceUID" in ds.file_meta:
+                ds.file_meta.MediaStorageSOPInstanceUID = ds.SOPInstanceUID
+        ds.save_as(target_path)
+
+    def loadCtSeries(self, files):
+        plugin = slicer.modules.dicomPlugins["DICOMScalarVolumePlugin"]()
+        loadables = plugin.examineForImport([list(files)])
+        if not loadables:
+            raise RuntimeError("The CT series could not be read.")
+        node = plugin.load(max(loadables, key=lambda l: (l.confidence, bool(l.selected))))
+        if not node:
+            raise RuntimeError("The CT series could not be loaded.")
+        return node
+
+    def loadRtFile(self, path, node_class):
+        """Loads one RT file through SlicerRT and returns the new node of the given class."""
+        previous = {n.GetID() for n in slicer.util.getNodesByClass(node_class)}
+        plugin = slicer.modules.dicomPlugins["DicomRtImportExportPlugin"]()
+        loadables = plugin.examineForImport([[path]])
+        if not loadables or not plugin.load(loadables[0]):
+            raise RuntimeError(f"SlicerRT could not load the file {os.path.basename(path)}.")
+        new_nodes = [n for n in slicer.util.getNodesByClass(node_class) if n.GetID() not in previous]
+        return new_nodes[-1] if new_nodes else None
+
+    def loadedRoiNumbers(self, segmentation_node):
+        numbers = set()
+        segmentation = segmentation_node.GetSegmentation()
+        for i in range(segmentation.GetNumberOfSegments()):
+            tag = vtk.reference("")
+            if segmentation.GetNthSegment(i).GetTag(self.ROI_NUMBER_TAG, tag):
+                numbers.add(int(tag.get()))
+        return numbers
+
+    def loadStructures(self, path, roi_numbers, new_uids=False):
+        """Loads only the given ROIs. SlicerRT builds the surfaces exactly as in a normal load.
+        Returns (segmentation node, names of the ROIs that produced no segment)."""
+        import shutil
+        import tempfile
+        names = {r["number"]: r["name"] for r in self.readRoiList(path)}
+        temp_dir = tempfile.mkdtemp(prefix="RadReirradiation_")
+        try:
+            temp_path = os.path.join(temp_dir, "RS.dcm")
+            self.writeFilteredStructureSet(path, temp_path, roi_numbers, new_uids)
+            node = self.loadRtFile(temp_path, "vtkMRMLSegmentationNode")
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        if node is None:
+            raise RuntimeError("None of the selected structures contains contours.")
+        loaded = self.loadedRoiNumbers(node)
+        return node, [names.get(n, str(n)) for n in roi_numbers if n not in loaded]
+
+    def addStructures(self, target_node, path, roi_numbers):
+        """Loads more ROIs of the same RTSTRUCT into a segmentation that is already in the scene."""
+        temp_node, missing = self.loadStructures(path, roi_numbers, new_uids=True)
+        try:
+            source = temp_node.GetSegmentation()
+            target = target_node.GetSegmentation()
+            registered = target_node.GetName().endswith("_REGISTERED")
+            for i in range(source.GetNumberOfSegments()):
+                segment = slicer.vtkSegment()
+                segment.DeepCopy(source.GetNthSegment(i))
+                if registered:
+                    # Same naming used by the registration step for the structures of RT1
+                    segment.SetName(segment.GetName() + "_PREV")
+                if not target.AddSegment(segment, target.GenerateUniqueSegmentID("Segment")):
+                    raise RuntimeError(f"Structure {segment.GetName()} could not be added.")
+        finally:
+            if temp_node.GetDisplayNode():
+                slicer.mrmlScene.RemoveNode(temp_node.GetDisplayNode())
+            slicer.mrmlScene.RemoveNode(temp_node)
+        return missing
+
+    def listPatients(self):
+        """Returns [(patient key, display name)] from the DICOM database."""
+        db = slicer.dicomDatabase
+        patients = []
+        for patient in db.patients():
+            file = next((f for study in db.studiesForPatient(patient) for series in db.seriesForStudy(study)
+                         for f in db.filesForSeries(series)[:1]), None)
+            if file:
+                name = db.fileValue(file, "0010,0010").replace("^", " ").strip() or "No name"
+                patients.append((patient, f"{name} ({db.fileValue(file, '0010,0020')})"))
+        return sorted(patients, key=lambda p: p[1].lower())
+
+    def listStudies(self, patient):
+        """Returns the studies of a patient sorted by date, with their CT, RTSTRUCT and RTDOSE objects."""
+        db = slicer.dicomDatabase
+        studies = []
+        for study_uid in db.studiesForPatient(patient):
+            study = {"date": "", "description": "", "CT": [], "RS": [], "DOSE": []}
+            for series_uid in db.seriesForStudy(study_uid):
+                files = [f for f in db.filesForSeries(series_uid) if f]
+                if not files:
+                    continue
+                study["date"] = study["date"] or db.fileValue(files[0], "0008,0020")
+                study["description"] = study["description"] or db.fileValue(files[0], "0008,1030")
+                modality = db.fileValue(files[0], "0008,0060")
+                description = db.fileValue(files[0], "0008,103E") or "No description"
+                if modality == "CT":
+                    study["CT"].append({"uid": series_uid, "files": files, "frame": db.fileValue(files[0], "0020,0052"),
+                                        "label": f"{description} ({len(files)} images)"})
+                elif modality in ("RTSTRUCT", "RTDOSE"):
+                    # A series can contain several RT objects, each one in its own file
+                    for file in files:
+                        item = {"file": file, "uid": db.fileValue(file, "0008,0018"),
+                                "frame": db.fileValue(file, "0020,0052")}
+                        if modality == "RTSTRUCT":
+                            item["label"] = db.fileValue(file, "3006,0002") or description
+                            study["RS"].append(item)
+                        else:
+                            item["label"] = self._doseLabel(file, description)
+                            study["DOSE"].append(item)
+            if study["CT"] or study["RS"] or study["DOSE"]:
+                studies.append(study)
+        return sorted(studies, key=lambda s: s["date"])
+
+    @staticmethod
+    def _doseLabel(path, description):
+        """Dose description with plan label and summation type, so that similar doses can be told apart."""
+        import pydicom
+        parts = [description]
+        try:
+            ds = pydicom.dcmread(path, force=True, stop_before_pixels=True)
+            plans = ds.get("ReferencedRTPlanSequence") or []
+            plan_path = slicer.dicomDatabase.fileForInstance(str(plans[0].ReferencedSOPInstanceUID)) if plans else ""
+            if plan_path:
+                parts.append(f"Plan: {slicer.dicomDatabase.fileValue(plan_path, '300A,0002')}")
+            if ds.get("DoseSummationType"):
+                parts.append(str(ds.DoseSummationType))
+        except Exception as e:
+            logging.warning(f"Could not read the dose header: {e}")
+        return " | ".join(parts)
+
     def runFastRegistration(self, fixed_ct, moving_ct, moving_dose, fixed_dose, use_deformable=False, use_affine=False,
                             manual_transform=None, use_manual_only=False, moving_boost_dose=None):
         # ==========================================================
@@ -3539,6 +3828,26 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
                 return node, segment_id
         return None, None
 
+    # Marks the volumes that can be used as dose in the calculation
+    DOSE_INPUT_ATTRIBUTE = "RadReirradiationDoseInput"
+
+    @staticmethod
+    def haveSameGeometry(node_a, node_b, tolerance_mm=0.1):
+        """True if every voxel of both volumes is at the same position (compares the corners of the grid)."""
+        import numpy as np
+        dimensions = node_a.GetImageData().GetDimensions()
+        if dimensions != node_b.GetImageData().GetDimensions():
+            return False
+        corners = np.array([[i, j, k, 1.0] for i in (0, dimensions[0] - 1) for j in (0, dimensions[1] - 1)
+                            for k in (0, dimensions[2] - 1)])
+        positions = []
+        for node in (node_a, node_b):
+            matrix = vtk.vtkMatrix4x4()
+            node.GetIJKToRASMatrix(matrix)
+            ijk_to_ras = np.array([[matrix.GetElement(r, c) for c in range(4)] for r in range(4)])
+            positions.append(corners @ ijk_to_ras.T)
+        return bool(np.abs(positions[0] - positions[1]).max() <= tolerance_mm)
+
     def procesarDosis(self, dose_a_node, dose_b_node, fx_a, fx_b, bio_config, custom_name="", boost_a_node=None,
                       fx_boost_a=0, boost_b_node=None, fx_boost_b=0):
         import numpy as np
@@ -3547,9 +3856,17 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
 
         # --- PASO A: Validaciones Clínicas ---
         if not dose_a_node or not dose_b_node:
-            raise ValueError("Please select both dose matrices (RT1 y RT2).")
+            raise ValueError("Please select both dose matrices (RT1 and RT2) in Panel 2.\n"
+                             "They are assigned automatically after the registration.")
+        if dose_a_node == dose_b_node:
+            raise ValueError("RT1 and RT2 are using the same dose volume. Check the doses in Panel 2.")
+        for label, node in (("RT1", dose_a_node), ("RT2", dose_b_node)):
+            if not node.GetAttribute(self.DOSE_INPUT_ATTRIBUTE):
+                raise ValueError(f"The volume selected for {label} is not a dose: {node.GetName()}")
         if fx_a <= 0 or fx_b <= 0:
             raise ValueError("The number of fractions must be greater than zero.")
+        if (boost_a_node and fx_boost_a <= 0) or (boost_b_node and fx_boost_b <= 0):
+            raise ValueError("The number of boost fractions must be greater than zero.")
         if not bio_config:
             raise ValueError("Biological configuration is empty. Please generate the table in Panel 3.1.")
 
@@ -3560,6 +3877,10 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
         if array_a.shape != array_b.shape:
             raise ValueError(
                 f"The Matrix dimensions do not match.\nDose RT1: {array_a.shape}\nDose RT2: {array_b.shape}\nYou must register and resample the images beforehand.")
+        if not self.haveSameGeometry(dose_a_node, dose_b_node):
+            # The sum is done voxel by voxel: with different grids it would add doses of different points
+            raise ValueError("The dose grids of RT1 and RT2 have the same size but not the same position or spacing.\n"
+                             "You must register and resample the images beforehand.")
 
         # ==========================================================
         # Capturar el fondo actual (El CT) antes de que Slicer lo cambie
@@ -3803,8 +4124,637 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
         display_node.SetUpperThreshold(dosis_max if hide_above else max(dosis_absoluta_max, dosis_max))
 
 
+class _StructureChecklist:
+    """List of structures with check boxes, name filter and quick selection buttons."""
+
+    def __init__(self):
+        self.rois = []
+        self.widget = qt.QWidget()
+        layout = qt.QVBoxLayout(self.widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.filter_edit = qt.QLineEdit()
+        self.filter_edit.setPlaceholderText("Filter structures...")
+        self.filter_edit.connect('textChanged(QString)', self._applyFilter)
+        layout.addWidget(self.filter_edit)
+        self.list_widget = qt.QListWidget()
+        self.list_widget.setMinimumHeight(220)
+        layout.addWidget(self.list_widget)
+        buttons = qt.QHBoxLayout()
+        self._buttons = []
+        for text, rule in (("All", lambda roi: True), ("None", lambda roi: False),
+                           ("Suggested", lambda roi: not roi["bulky"])):
+            button = qt.QPushButton(text)
+            button.setAutoDefault(False)
+            button.connect('clicked(bool)', lambda checked=False, rule=rule: self._check(rule))
+            buttons.addWidget(button)
+            self._buttons.append(button)
+        layout.addLayout(buttons)
+
+    def setRois(self, rois, check_suggested=True):
+        self.rois = list(rois)
+        self.filter_edit.setText("")
+        self.list_widget.clear()
+        for roi in self.rois:
+            self.list_widget.addItem(roi["name"])
+        self._check(lambda roi: check_suggested and not roi["bulky"])
+
+    def _check(self, rule):
+        for row, roi in enumerate(self.rois):
+            self.list_widget.item(row).setCheckState(qt.Qt.Checked if rule(roi) else qt.Qt.Unchecked)
+
+    def _applyFilter(self, text):
+        for row, roi in enumerate(self.rois):
+            self.list_widget.setRowHidden(row, text.lower() not in roi["name"].lower())
+
+    def selectedNumbers(self):
+        return [roi["number"] for row, roi in enumerate(self.rois)
+                if self.list_widget.item(row).checkState() == qt.Qt.Checked]
+
+
+def _formatDicomDate(date):
+    return f"{date[:4]}-{date[4:6]}-{date[6:]}" if date and len(date) == 8 else (date or "Unknown")
+
+
+class _TreatmentPanel:
+    """Selection of study, CT, RTSTRUCT, structures and doses for one treatment (RT1 or RT2)."""
+
+    def __init__(self, title, logic):
+        self.logic = logic
+        self.studies = []
+        self.cts = []
+        self.structs = []
+        self.doses = []
+        self.reference_ct_uid = ""
+        self.group = qt.QGroupBox(title)
+        layout = qt.QFormLayout(self.group)
+        self.study_combo = self._combo(layout, "Study:", self._onStudyChanged)
+        self.struct_combo = self._combo(layout, "RTSTRUCT:", self._onStructChanged)
+        self.ct_combo = self._combo(layout, "CT:")
+        self.dose_combo = self._combo(layout, "Dose:")
+        self.boost_combo = self._combo(layout, "Boost dose:")
+        self.checklist = _StructureChecklist()
+        layout.addRow(qt.QLabel("Structures to load:"))
+        layout.addRow(self.checklist.widget)
+
+    @staticmethod
+    def _combo(layout, label, callback=None):
+        combo = qt.QComboBox()
+        combo.setMinimumContentsLength(28)
+        combo.setSizeAdjustPolicy(qt.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        if callback:
+            combo.connect('currentIndexChanged(int)', callback)
+        layout.addRow(label, combo)
+        return combo
+
+    @staticmethod
+    def _fill(combo, labels, index):
+        combo.blockSignals(True)
+        combo.clear()
+        for label in labels:
+            combo.addItem(label)
+        combo.setCurrentIndex(index)
+        combo.blockSignals(False)
+
+    def setStudies(self, all_studies, use_newest):
+        self.studies = [s for s in all_studies if s["RS"] or s["DOSE"]]
+        index = len(self.studies) - 1 if use_newest else min(0, len(self.studies) - 1)
+        # The CT can belong to a different study than the plan, so all the CTs of the patient are offered
+        self.cts = [dict(ct, label=f"{_formatDicomDate(s['date'])} | {ct['label']}", study=s)
+                    for s in all_studies for ct in s["CT"]]
+        self._fill(self.ct_combo, ["-- Select --"] + [ct["label"] for ct in self.cts], 0)
+        self._fill(self.study_combo,
+                   [f"{_formatDicomDate(s['date'])}  {s['description']}" for s in self.studies], index)
+        self._onStudyChanged()
+
+    def _onStudyChanged(self, *args):
+        index = self.study_combo.currentIndex
+        study = self.studies[index] if 0 <= index < len(self.studies) else {"RS": [], "DOSE": []}
+        self.structs, self.doses = study["RS"], study["DOSE"]
+        self._fill(self.struct_combo, ["None"] + [s["label"] for s in self.structs], len(self.structs))
+        # Clinical fail-safe: with several doses the user must choose the base dose
+        dose_labels = [d["label"] for d in self.doses]
+        self._fill(self.dose_combo, ["-- Select --"] + dose_labels, 1 if len(self.doses) == 1 else 0)
+        self._fill(self.boost_combo, ["None"] + dose_labels, 0)
+        self._onStructChanged()
+
+    def _onStructChanged(self, *args):
+        rs = self._current(self.struct_combo, self.structs)
+        rois = []
+        self.reference_ct_uid = ""
+        if rs:
+            try:
+                rois = self.logic.readRoiList(rs["file"])
+                self.reference_ct_uid = self.logic.referencedCtSeriesUid(rs["file"])
+            except Exception as e:
+                logging.exception("Could not read the RTSTRUCT")
+                slicer.util.warningDisplay(f"The RTSTRUCT could not be read:\n{str(e)}", windowTitle="Fast Load")
+        self.checklist.setRois(rois)
+
+        index = self.study_combo.currentIndex
+        study = self.studies[index] if 0 <= index < len(self.studies) else None
+        same_study = [i for i, ct in enumerate(self.cts) if ct["study"] is study]
+        referenced = [i for i, ct in enumerate(self.cts) if ct["uid"] == self.reference_ct_uid]
+        if referenced:
+            ct_index = referenced[0] + 1
+        elif len(same_study) == 1:
+            ct_index = same_study[0] + 1
+        else:
+            ct_index = 0
+        self.ct_combo.setCurrentIndex(ct_index)
+
+    @staticmethod
+    def _current(combo, items):
+        """Selected item, or None for the first entry ('None' / '-- Select --')."""
+        index = combo.currentIndex - 1
+        return items[index] if 0 <= index < len(items) else None
+
+    def selection(self):
+        result = {"CT": self._current(self.ct_combo, self.cts), "RS": None,
+                  "DOSE": self._current(self.dose_combo, self.doses),
+                  "BOOST": self._current(self.boost_combo, self.doses), "date": "Unknown", "raw_date": ""}
+        index = self.study_combo.currentIndex
+        if 0 <= index < len(self.studies):
+            result["raw_date"] = self.studies[index]["date"]
+            result["date"] = _formatDicomDate(result["raw_date"])
+        rs = self._current(self.struct_combo, self.structs)
+        numbers = self.checklist.selectedNumbers()
+        if rs and numbers:
+            result["RS"] = dict(rs, rois=numbers)
+        return result
+
+    def problems(self, label, selected):
+        """Returns (errors, warnings) of the current selection."""
+        errors, warnings = [], []
+        ct, dose, boost = selected["CT"], selected["DOSE"], selected["BOOST"]
+        if not ct:
+            errors.append(f"{label}: select a CT.")
+        if not dose:
+            errors.append(f"{label}: select a dose.")
+        if dose and boost and dose["file"] == boost["file"]:
+            errors.append(f"{label}: the base dose and the boost dose are the same file.")
+        if ct and selected["RS"] and self.reference_ct_uid and ct["uid"] != self.reference_ct_uid:
+            warnings.append(f"{label}: the structures were contoured on a different CT.")
+        for name, item in (("dose", dose), ("boost dose", boost)):
+            if ct and item and ct["frame"] and item["frame"] and ct["frame"] != item["frame"]:
+                warnings.append(f"{label}: the {name} and the CT have different frames of reference.")
+        return errors, warnings
+
+
+class _BaseDialog:
+    def __init__(self, title, ok_text):
+        self.selection = None
+        self.dialog = qt.QDialog(slicer.util.mainWindow())
+        self.dialog.setWindowTitle(title)
+        self.layout = qt.QVBoxLayout(self.dialog)
+        self._button_row = qt.QHBoxLayout()
+        self.ok_button = qt.QPushButton(ok_text)
+        self.ok_button.setDefault(True)
+        self.ok_button.connect('clicked(bool)', self._onAccept)
+        self.cancel_button = qt.QPushButton("Cancel")
+        self.cancel_button.setAutoDefault(False)
+        self.cancel_button.connect('clicked(bool)', lambda checked=False: self.dialog.reject())
+        self._button_row.addStretch(1)
+        self._button_row.addWidget(self.cancel_button)
+        self._button_row.addWidget(self.ok_button)
+
+    def exec_(self):
+        self.layout.addLayout(self._button_row)
+        accepted = bool(self.dialog.exec_())
+        self.dialog.deleteLater()
+        return accepted
+
+
+class _FastLoadDialog(_BaseDialog):
+    """Chooses, from the DICOM database, what is loaded for RT1 and RT2."""
+
+    def __init__(self, logic):
+        _BaseDialog.__init__(self, "Fast Load: Select Data and Structures", "Load")
+        self.logic = logic
+        self.patients = []
+
+        top = qt.QHBoxLayout()
+        top.addWidget(qt.QLabel("Patient:"))
+        self.patient_combo = qt.QComboBox()
+        self.patient_combo.connect('currentIndexChanged(int)', self._onPatientChanged)
+        top.addWidget(self.patient_combo, 1)
+        self.import_button = qt.QPushButton("Import DICOM Folder...")
+        self.import_button.setAutoDefault(False)
+        self.import_button.setToolTip(
+            "Adds a folder exported from the TPS to the DICOM database.\n"
+            "The files are linked, not copied: keep the folder until the analysis is finished.")
+        self.import_button.connect('clicked(bool)', self._onImportClicked)
+        top.addWidget(self.import_button)
+        self.layout.addLayout(top)
+
+        panels = qt.QHBoxLayout()
+        self.prev_panel = _TreatmentPanel("RT1: Previous Treatment (Moving)", logic)
+        self.curr_panel = _TreatmentPanel("RT2: Current Plan (Fixed)", logic)
+        panels.addWidget(self.prev_panel.group)
+        panels.addWidget(self.curr_panel.group)
+        self.layout.addLayout(panels)
+        hint = qt.QLabel("Large structures such as body, skin, couch and rings are unchecked by default because they "
+                         "take the longest to load. Check them only if you need them in the analysis.")
+        hint.setWordWrap(True)
+        self.layout.addWidget(hint)
+        self._refreshPatients()
+
+    def _refreshPatients(self, preferred=None):
+        self.patients = self.logic.listPatients()
+        keys = [key for key, _ in self.patients]
+        _TreatmentPanel._fill(self.patient_combo, [name for _, name in self.patients],
+                              keys.index(preferred) if preferred in keys else (0 if keys else -1))
+        self._onPatientChanged()
+
+    def _onPatientChanged(self, *args):
+        index = self.patient_combo.currentIndex
+        studies = []
+        qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
+        try:
+            if 0 <= index < len(self.patients):
+                studies = self.logic.listStudies(self.patients[index][0])
+        except Exception as e:
+            logging.exception("Could not read the studies")
+            slicer.util.warningDisplay(
+                f"The studies of this patient could not be read:\n{str(e)}\n\n"
+                "Use the DICOM module and 'Load Data: Manual-match' instead.",
+                windowTitle="Fast Load", parent=self.dialog)
+        finally:
+            qt.QApplication.restoreOverrideCursor()
+        # Oldest study as RT1 and newest as RT2
+        self.prev_panel.setStudies(studies, use_newest=False)
+        self.curr_panel.setStudies(studies, use_newest=True)
+
+    def _onImportClicked(self, *args):
+        folder = qt.QFileDialog.getExistingDirectory(self.dialog, "Select the DICOM folder exported from the TPS")
+        if not folder:
+            return
+        from DICOMLib import DICOMUtils
+        index = self.patient_combo.currentIndex
+        current = self.patients[index][0] if 0 <= index < len(self.patients) else None
+        before = {key for key, _ in self.patients}
+        qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
+        try:
+            imported = DICOMUtils.importDicom(folder)
+        finally:
+            qt.QApplication.restoreOverrideCursor()
+        if not imported:
+            slicer.util.warningDisplay("The folder could not be imported.", windowTitle="Fast Load")
+        new = [p for p in slicer.dicomDatabase.patients() if p not in before]
+        self._refreshPatients(new[0] if new else current)
+
+    def _onAccept(self, *args):
+        prev, curr = self.prev_panel.selection(), self.curr_panel.selection()
+        errors, warnings = [], []
+        for panel, label, selected in ((self.prev_panel, "RT1", prev), (self.curr_panel, "RT2", curr)):
+            panel_errors, panel_warnings = panel.problems(label, selected)
+            errors += panel_errors
+            warnings += panel_warnings
+        if prev["CT"] and curr["CT"] and prev["CT"]["uid"] == curr["CT"]["uid"]:
+            errors.append("RT1 and RT2 cannot use the same CT.")
+        prev_doses = {d["file"] for d in (prev["DOSE"], prev["BOOST"]) if d}
+        curr_doses = {d["file"] for d in (curr["DOSE"], curr["BOOST"]) if d}
+        if prev_doses & curr_doses:
+            errors.append("The same dose is selected in RT1 and RT2.")
+        if prev["RS"] and curr["RS"] and prev["RS"]["file"] == curr["RS"]["file"]:
+            errors.append("The same RTSTRUCT is selected in RT1 and RT2.")
+        if not prev["RS"] and not curr["RS"]:
+            errors.append("Select at least one structure.")
+        if errors:
+            slicer.util.warningDisplay("\n".join(errors), windowTitle="Check the Selection", parent=self.dialog)
+            return
+        if prev["raw_date"] and curr["raw_date"] and prev["raw_date"] > curr["raw_date"]:
+            warnings.append(f"RT1 (Previous) date {prev['date']} is later than RT2 (Current) date {curr['date']}.")
+        if warnings and not slicer.util.confirmYesNoDisplay(
+                "\n".join(warnings) + "\n\nContinue anyway?", windowTitle="Check the Selection",
+                parent=self.dialog):
+            return
+        self.selection = {"PREV": prev, "CURR": curr, "patient": self.patients[self.patient_combo.currentIndex][1]}
+        self.dialog.accept()
+
+
+class _AddStructuresDialog(_BaseDialog):
+    """Chooses the remaining structures of the RTSTRUCTs that are already loaded."""
+
+    def __init__(self, groups):
+        _BaseDialog.__init__(self, "Add Structures", "Add")
+        row = qt.QHBoxLayout()
+        self.checklists = []
+        for label, rois in groups:
+            group = qt.QGroupBox(label)
+            group_layout = qt.QVBoxLayout(group)
+            checklist = _StructureChecklist()
+            checklist.setRois(rois, check_suggested=False)
+            group_layout.addWidget(checklist.widget)
+            row.addWidget(group)
+            self.checklists.append(checklist)
+        self.layout.addLayout(row)
+
+    def _onAccept(self, *args):
+        self.selection = [checklist.selectedNumbers() for checklist in self.checklists]
+        self.dialog.accept()
+
+
+class _DashedContours(VTKObservationMixin):
+    """Draws the structures of one segmentation as dashed contours in the slice views.
+
+    Slicer can only draw solid segment outlines, so the closed surfaces are cut here with each slice plane.
+    The segmentation itself is never modified. If anything fails, the solid outline of Slicer is restored,
+    so that the contours never disappear."""
+
+    DASH_PIXELS = 9.0
+    GAP_PIXELS = 6.0
+
+    def __init__(self):
+        VTKObservationMixin.__init__(self)
+        self.node = None
+        self._views = {}  # slice view name -> dict(slice_node, view, renderer, actor, mapper)
+        self._surfaces = {}  # segment ID -> (cache key, surface, bounds)
+        self._timer = qt.QTimer()
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(0)
+        self._timer.connect('timeout()', self._updateAllViews)
+        self._layout_connected = False
+
+    # --- Activation ---
+    def isActive(self, node):
+        return node is not None and node == self.node
+
+    def setNode(self, node):
+        if node == self.node:
+            return
+        self._deactivate()
+        if node is None or not self._isSupported(node):
+            return
+        try:
+            self.node = node
+            self._createViews()
+            segmentation_events = slicer.vtkSegmentation
+            for event in (slicer.vtkMRMLTransformableNode.TransformModifiedEvent, segmentation_events.SegmentAdded,
+                          segmentation_events.SegmentRemoved, segmentation_events.SegmentModified):
+                self.addObserver(node, event, self._scheduleUpdate)
+            self.addObserver(node.GetDisplayNode(), vtk.vtkCommand.ModifiedEvent, self._scheduleUpdate)
+            # A saved scene must show the contours even without this module
+            self.addObserver(slicer.mrmlScene, slicer.mrmlScene.StartSaveEvent, self._onStartSave)
+            self.addObserver(slicer.mrmlScene, slicer.mrmlScene.EndSaveEvent, self._onEndSave)
+            if not self._layout_connected:
+                slicer.app.layoutManager().connect('layoutChanged(int)', self._onLayoutChanged)
+                self._layout_connected = True
+            node.GetDisplayNode().SetVisibility2DOutline(False)
+            self._updateAllViews()
+        except Exception as e:
+            self._fail(e)
+
+    def cleanup(self):
+        self._deactivate()
+        self._timer.stop()
+        if self._layout_connected:
+            slicer.app.layoutManager().disconnect('layoutChanged(int)', self._onLayoutChanged)
+            self._layout_connected = False
+
+    @staticmethod
+    def _surfaceName():
+        return slicer.vtkSegmentationConverter.GetSegmentationClosedSurfaceRepresentationName()
+
+    def _isSupported(self, node):
+        """SlicerRT skips the closed surfaces of extremely large structure sets."""
+        return bool(node.GetDisplayNode()) and node.GetSegmentation().ContainsRepresentation(self._surfaceName())
+
+    def _deactivate(self):
+        node, self.node = self.node, None
+        self._removeViews()
+        self.removeObservers()
+        self._surfaces = {}
+        if node is not None and node.GetDisplayNode():
+            node.GetDisplayNode().SetVisibility2DOutline(True)
+
+    def _fail(self, error):
+        logging.error(f"Dashed contours are not available, using solid contours: {error}")
+        if self.node is not None and self.node.GetDisplayNode():
+            # Without dashes, a thicker line is what tells RT1 apart
+            self.node.GetDisplayNode().SetSliceIntersectionThickness(4)
+        self._deactivate()
+
+    # --- Events ---
+    def _scheduleUpdate(self, caller=None, event=None):
+        self._timer.start()
+
+    def _onLayoutChanged(self, *args):
+        if self.node is None:
+            return
+        try:
+            self._removeViews()
+            self._createViews()
+        except Exception as e:
+            self._fail(e)
+            return
+        self._scheduleUpdate()
+
+    def _onStartSave(self, caller=None, event=None):
+        if self.node is not None and self.node.GetDisplayNode():
+            self.node.GetDisplayNode().SetVisibility2DOutline(True)
+
+    def _onEndSave(self, caller=None, event=None):
+        if self.node is not None and self.node.GetDisplayNode():
+            self.node.GetDisplayNode().SetVisibility2DOutline(False)
+
+    # --- Slice views ---
+    def _createViews(self):
+        layout_manager = slicer.app.layoutManager()
+        for name in layout_manager.sliceViewNames():
+            slice_widget = layout_manager.sliceWidget(name)
+            mapper = vtk.vtkPolyDataMapper2D()
+            mapper.SetScalarModeToUseCellData()
+            mapper.SetInputData(vtk.vtkPolyData())
+            actor = vtk.vtkActor2D()
+            actor.SetMapper(mapper)
+            view = slice_widget.sliceView()
+            renderer = view.renderWindow().GetRenderers().GetFirstRenderer()
+            renderer.AddViewProp(actor)
+            slice_node = slice_widget.sliceLogic().GetSliceNode()
+            self._views[name] = {"slice_node": slice_node, "view": view, "renderer": renderer,
+                                 "actor": actor, "mapper": mapper}
+            self.addObserver(slice_node, vtk.vtkCommand.ModifiedEvent, self._onSliceModified)
+
+    def _removeViews(self):
+        for item in self._views.values():
+            self.removeObserver(item["slice_node"], vtk.vtkCommand.ModifiedEvent, self._onSliceModified)
+            item["renderer"].RemoveViewProp(item["actor"])
+            item["view"].scheduleRender()
+        self._views = {}
+
+    def _onSliceModified(self, caller, event=None):
+        try:
+            for item in list(self._views.values()):
+                if item["slice_node"] == caller:
+                    self._updateView(item)
+        except Exception as e:
+            self._fail(e)
+
+    def _updateAllViews(self):
+        if self.node is None:
+            return
+        try:
+            for item in list(self._views.values()):
+                self._updateView(item)
+                item["view"].scheduleRender()
+        except Exception as e:
+            self._fail(e)
+
+    # --- Geometry ---
+    def _nodeToWorld(self):
+        """Returns (matrix, transform): matrix for linear transforms, general transform for deformable ones."""
+        matrix = vtk.vtkMatrix4x4()
+        parent = self.node.GetParentTransformNode()
+        if parent is None:
+            return matrix, None
+        if parent.IsTransformToWorldLinear():
+            parent.GetMatrixTransformToWorld(matrix)
+            return matrix, None
+        transform = vtk.vtkGeneralTransform()
+        slicer.vtkMRMLTransformNode.GetTransformBetweenNodes(parent, None, transform)
+        return matrix, transform
+
+    def _surface(self, segment_id, segment, transform):
+        """Surface of a segment and its bounds. Deformed surfaces are cached because they are slow to compute."""
+        surface = segment.GetRepresentation(self._surfaceName())
+        if surface is None or surface.GetNumberOfPoints() == 0:
+            return None, None
+        parent = self.node.GetParentTransformNode()
+        key = (surface, surface.GetMTime(), (parent, parent.GetTransformToWorldMTime()) if transform else None)
+        cached = self._surfaces.get(segment_id)
+        if cached is None or cached[0] != key:
+            if transform:
+                warper = vtk.vtkTransformPolyDataFilter()
+                warper.SetInputData(surface)
+                warper.SetTransform(transform)
+                warper.Update()
+                surface = warper.GetOutput()
+            cached = (key, surface, surface.GetBounds())
+            self._surfaces[segment_id] = cached
+        return cached[1], cached[2]
+
+    def _updateView(self, item):
+        import numpy as np
+        from vtk.util.numpy_support import vtk_to_numpy
+        display_node = self.node.GetDisplayNode()
+        actor = item["actor"]
+        slice_node = item["slice_node"]
+        visible = bool(display_node and display_node.GetVisibility() and display_node.GetVisibility2D()
+                       and display_node.IsDisplayableInView(slice_node.GetID()))
+        actor.SetVisibility(visible)
+        if not visible:
+            return
+        actor.GetProperty().SetLineWidth(display_node.GetSliceIntersectionThickness())
+
+        # The cut is done in the coordinates of the segmentation, so linear transforms need no surface copy
+        node_to_world, transform = self._nodeToWorld()
+        world_to_node = vtk.vtkMatrix4x4()
+        vtk.vtkMatrix4x4.Invert(node_to_world, world_to_node)
+        xy_to_node = vtk.vtkMatrix4x4()
+        vtk.vtkMatrix4x4.Multiply4x4(world_to_node, slice_node.GetXYToRAS(), xy_to_node)
+        node_to_xy = vtk.vtkMatrix4x4()
+        vtk.vtkMatrix4x4.Invert(xy_to_node, node_to_xy)
+        to_node = np.array([[xy_to_node.GetElement(r, c) for c in range(4)] for r in range(4)])
+        to_xy = np.array([[node_to_xy.GetElement(r, c) for c in range(4)] for r in range(4)])
+        origin = to_node[:3, 3]
+        normal = np.cross(to_node[:3, 0], to_node[:3, 1])
+        length = np.linalg.norm(normal)
+        if length == 0:
+            return
+        normal = normal / length
+
+        starts, ends, colors = [], [], []
+        segmentation = self.node.GetSegmentation()
+        for i in range(segmentation.GetNumberOfSegments()):
+            segment_id = segmentation.GetNthSegmentID(i)
+            if not (display_node.GetSegmentVisibility(segment_id)
+                    and display_node.GetSegmentVisibility2DOutline(segment_id)):
+                continue
+            segment = segmentation.GetSegment(segment_id)
+            surface, bounds = self._surface(segment_id, segment, transform)
+            if surface is None:
+                continue
+            corners = np.array([[x, y, z] for x in bounds[0:2] for y in bounds[2:4] for z in bounds[4:6]])
+            distances = (corners - origin) @ normal
+            if distances.min() > 0 or distances.max() < 0:
+                continue
+            plane = vtk.vtkPlane()
+            plane.SetOrigin(*origin)
+            plane.SetNormal(*normal)
+            cutter = vtk.vtkCutter()
+            cutter.SetInputData(surface)
+            cutter.SetCutFunction(plane)
+            stripper = vtk.vtkStripper()
+            stripper.SetInputConnection(cutter.GetOutputPort())
+            stripper.JoinContiguousSegmentsOn()
+            stripper.SetMaximumLength(100000)
+            stripper.Update()
+            contour = stripper.GetOutput()
+            if contour.GetNumberOfPoints() == 0:
+                continue
+            points = vtk_to_numpy(contour.GetPoints().GetData()).astype(float)
+            points = (points @ to_xy[:3, :3].T + to_xy[:3, 3])[:, :2]
+            opacity = (display_node.GetSegmentOpacity2DOutline(segment_id) * display_node.GetOpacity2DOutline()
+                       * display_node.GetOpacity())
+            color = [int(round(255 * c)) for c in segment.GetColor()] + [int(round(255 * opacity))]
+            ids = vtk.vtkIdList()
+            lines = contour.GetLines()
+            lines.InitTraversal()
+            while lines.GetNextCell(ids):
+                line = points[[ids.GetId(k) for k in range(ids.GetNumberOfIds())]]
+                line_starts, line_ends = self.dashPolyline(line, self.DASH_PIXELS, self.GAP_PIXELS)
+                starts.append(line_starts)
+                ends.append(line_ends)
+                colors.append(np.tile(np.array(color, dtype=np.uint8), (len(line_starts), 1)))
+        item["mapper"].SetInputData(self._linesPolyData(starts, ends, colors))
+
+    @staticmethod
+    def dashPolyline(points, dash, gap):
+        """Splits a polyline (N x 2, pixels) into the line segments covered by the dashes."""
+        import numpy as np
+        steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
+        keep = np.concatenate([[True], steps > 1e-6])
+        points = points[keep]
+        if len(points) < 2:
+            return np.zeros((0, 2)), np.zeros((0, 2))
+        position = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))])
+        total = position[-1]
+        # A whole number of periods, so that closed contours have no irregular dash at the seam.
+        # Very small contours still get two dashes.
+        count = max(2, int(round(total / (dash + gap))))
+        period = total / count
+        dash = period * dash / (dash + gap)
+        dash_starts = np.arange(count) * period
+        breaks = np.unique(np.concatenate([position, dash_starts, dash_starts + dash]))
+        middle = (breaks[:-1] + breaks[1:]) / 2.0
+        inside = (middle % period) < dash
+        xy = np.column_stack([np.interp(breaks, position, points[:, 0]), np.interp(breaks, position, points[:, 1])])
+        return xy[:-1][inside], xy[1:][inside]
+
+    @staticmethod
+    def _linesPolyData(starts, ends, colors):
+        import numpy as np
+        from vtk.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
+        poly_data = vtk.vtkPolyData()
+        count = sum(len(s) for s in starts)
+        if count == 0:
+            return poly_data
+        xyz = np.zeros((2 * count, 3))
+        xyz[0::2, :2] = np.concatenate(starts)
+        xyz[1::2, :2] = np.concatenate(ends)
+        points = vtk.vtkPoints()
+        points.SetData(numpy_to_vtk(xyz, deep=True))
+        cells = np.column_stack([np.full(count, 2), np.arange(count) * 2, np.arange(count) * 2 + 1]).astype(np.int64)
+        lines = vtk.vtkCellArray()
+        lines.ImportLegacyFormat(numpy_to_vtkIdTypeArray(cells.ravel(), deep=True))
+        poly_data.SetPoints(points)
+        poly_data.SetLines(lines)
+        poly_data.GetCellData().SetScalars(numpy_to_vtk(np.concatenate(colors), deep=True))
+        return poly_data
+
+
 class _DvhWheelZoomFilter(qt.QObject):
-    """Intercepta la rueda del ratón en la vista del DVH para usar un zoom acotado."""
+    """Bounded wheel zoom in the DVH view. It also refits the legend when the view is resized."""
 
     def __init__(self, widget):
         qt.QObject.__init__(self)
@@ -3817,6 +4767,8 @@ class _DvhWheelZoomFilter(qt.QObject):
             except Exception as e:
                 logging.warning(f"DVH wheel zoom error: {e}")
                 return False
+        if event.type() == qt.QEvent.Resize:
+            self._widget._onDvhViewResized()
         return False
 
 
@@ -3828,4 +4780,60 @@ class RadReirradiationTest(ScriptedLoadableModuleTest):
         slicer.mrmlScene.Clear()
 
     def runTest(self):
-        pass
+        self.setUp()
+        self.test_filteredStructureSet()
+
+    def test_filteredStructureSet(self):
+        """The filtered RTSTRUCT keeps only the chosen ROIs, with identical contours, and leaves the source intact."""
+        import shutil
+        import tempfile
+        import pydicom
+        from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
+        from pydicom.uid import ExplicitVRLittleEndian, generate_uid
+
+        structures = [(1, "BODY", "EXTERNAL"), (2, "Spinal Cord", "ORGAN"), (7, "PTV_60", "PTV"), (9, "z_Ring", "")]
+        meta = FileMetaDataset()
+        meta.MediaStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.481.3"
+        meta.MediaStorageSOPInstanceUID = generate_uid()
+        meta.TransferSyntaxUID = ExplicitVRLittleEndian
+        ds = FileDataset(None, {}, file_meta=meta, preamble=b"\0" * 128)
+        ds.SOPClassUID, ds.SOPInstanceUID = meta.MediaStorageSOPClassUID, meta.MediaStorageSOPInstanceUID
+        ds.SeriesInstanceUID, ds.Modality = generate_uid(), "RTSTRUCT"
+        ds.StructureSetROISequence, ds.ROIContourSequence, ds.RTROIObservationsSequence = [], [], []
+        for number, name, roi_type in structures:
+            roi, contours, contour, observation = Dataset(), Dataset(), Dataset(), Dataset()
+            roi.ROINumber, roi.ROIName = number, name
+            contour.ContourGeometricType, contour.NumberOfContourPoints = "CLOSED_PLANAR", 3
+            contour.ContourData = [f"{number}.123456", "0", "0", "10", "0", "0", "10", "10.5", "0"]
+            contours.ReferencedROINumber, contours.ContourSequence = number, [contour]
+            observation.ObservationNumber, observation.ReferencedROINumber = number, number
+            observation.RTROIInterpretedType = roi_type
+            ds.StructureSetROISequence.append(roi)
+            ds.ROIContourSequence.append(contours)
+            ds.RTROIObservationsSequence.append(observation)
+
+        logic = RadReirradiationLogic
+        folder = tempfile.mkdtemp()
+        try:
+            source, target = os.path.join(folder, "source.dcm"), os.path.join(folder, "target.dcm")
+            ds.save_as(source)
+            with open(source, "rb") as f:
+                source_bytes = f.read()
+            self.assertEqual([(r["number"], r["bulky"]) for r in logic.readRoiList(source)],
+                             [(1, True), (2, False), (7, False), (9, True)])
+            logic.writeFilteredStructureSet(source, target, [2, 7])
+            result = pydicom.dcmread(target)
+            self.assertEqual(result.SOPInstanceUID, ds.SOPInstanceUID)
+            self.assertEqual([r.ROIName for r in result.StructureSetROISequence], ["Spinal Cord", "PTV_60"])
+            self.assertEqual([r.ReferencedROINumber for r in result.ROIContourSequence], [2, 7])
+            self.assertEqual([r.ReferencedROINumber for r in result.RTROIObservationsSequence], [2, 7])
+            for before, after in zip(ds.ROIContourSequence[1:3], result.ROIContourSequence):
+                self.assertEqual(before.ContourSequence[0].ContourData, after.ContourSequence[0].ContourData)
+            logic.writeFilteredStructureSet(source, target, [1], new_uids=True)
+            result = pydicom.dcmread(target)
+            self.assertNotEqual(result.SeriesInstanceUID, ds.SeriesInstanceUID)
+            self.assertEqual(result.file_meta.MediaStorageSOPInstanceUID, result.SOPInstanceUID)
+            with open(source, "rb") as f:
+                self.assertEqual(source_bytes, f.read())
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
