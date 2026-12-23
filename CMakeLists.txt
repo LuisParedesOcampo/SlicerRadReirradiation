@@ -17,6 +17,8 @@ slicerMacroBuildScriptedModule(
   NAME RadReirradiation
   SCRIPTS
     RadReirradiation.py
+    RadReirradiationLib/__init__.py
+    RadReirradiationLib/registration.py
   RESOURCES
     Resources/Icons/RadReirradiation.png
 )

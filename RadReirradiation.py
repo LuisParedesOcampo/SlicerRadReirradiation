@@ -51,6 +51,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._dvh_report = None
         self._metrics_dose = None
         self._eqd2_setup = None
+        # Registration method that produced the current resampled dose
+        self._registration_description = None
 
     def setup(self):
         ScriptedLoadableModuleWidget.setup(self)
@@ -366,24 +368,67 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.advanced_rotation_checkbox.connect('toggled(bool)', self.onAdvancedRotationToggled)
         self.manual_only_checkbox.connect('toggled(bool)', self.onManualOnlyToggled)
 
+        # Region of interest of the automatic registration
+        self.roi_checkbox = qt.QCheckBox("Limit Registration to a Region of Interest (ROI)")
+        self.roi_checkbox.setChecked(False)
+        self.roi_checkbox.setToolTip(
+            "Shows a box on the current CT. The rigid registration is refined using only the anatomy inside it, and\n"
+            "the deformable registration only changes the anatomy inside it (it fades out smoothly around the box).\n"
+            "Drag the handles of the box in the slice views to adjust it.")
+        preAlignLayout.addRow(self.roi_checkbox)
+
+        self.roi_widget = qt.QWidget()
+        roi_layout = qt.QHBoxLayout(self.roi_widget)
+        roi_layout.setContentsMargins(20, 0, 0, 0)
+        self.roi_fit_button = qt.QPushButton("Fit Box to Visible RT2 Structures")
+        self.roi_fit_button.setToolTip(
+            "Places the box around the RT2 (current) structures that are visible, for example only the PTV.")
+        self.roi_margin_spinbox = qt.QSpinBox()
+        self.roi_margin_spinbox.setRange(0, 100)
+        self.roi_margin_spinbox.setSingleStep(5)
+        self.roi_margin_spinbox.setValue(30)
+        self.roi_margin_spinbox.setSuffix(" mm")
+        roi_layout.addWidget(self.roi_fit_button, 1)
+        roi_layout.addWidget(qt.QLabel("Margin:"))
+        roi_layout.addWidget(self.roi_margin_spinbox)
+        self.roi_widget.hide()
+        preAlignLayout.addRow(self.roi_widget)
+        self.roi_node = None
+        self.roi_checkbox.connect('toggled(bool)', self.onRoiToggled)
+        self.roi_fit_button.connect('clicked(bool)', self.onFitRoiToStructures)
+
+        # Quality of the automatic registration
+        self.quality_combobox = qt.QComboBox()
+        for label, key in (("Fast (preview or old computers)", "fast"), ("Standard (recommended)", "standard"),
+                           ("High (powerful workstations)", "high")):
+            self.quality_combobox.addItem(label, key)
+        self.quality_combobox.setCurrentIndex(1)
+        self.quality_combobox.setToolTip(
+            "Resolution used to calculate the registration. The result depends on this option and not on the\n"
+            "computer: a slower computer only takes longer.")
+        preAlignLayout.addRow("Registration Quality:", self.quality_combobox)
+
         # Casilla para Registro Afín (Escala y Cizalladura)
-        self.affine_checkbox = qt.QCheckBox("Enable Affine Transform (Slower, high RAM)")
+        self.affine_checkbox = qt.QCheckBox("Enable Affine Transform")
         self.affine_checkbox.setChecked(False)
         self.affine_checkbox.setToolTip(
-            "It adds 12 degrees of freedom. Ideal for skull or calibration differences between CTs, but it requires a lot of RAM.")
+            "It adds scale and shear (12 degrees of freedom). Only for calibration differences between CTs.")
         preAlignLayout.addRow(self.affine_checkbox)
 
         # Casilla para Registro Deformable
         self.deformable_checkbox = qt.QCheckBox(
-            "Enable Deformable (B-Spline) Registration, It will take several minutes..")
+            "Enable Deformable Registration")
         self.deformable_checkbox.setChecked(False)
         self.deformable_checkbox.setToolTip(
-            "First calculate Rigid, then apply Deformable. This may take several minutes.")
+            "First calculate Rigid, then apply Deformable. Always check the result visually before using the dose.")
         preAlignLayout.addRow(self.deformable_checkbox)
 
         # Botón Azul de Registro
         self.registerButton = qt.QPushButton("Auto-Registration and Dose Resample")
-        self.registerButton.toolTip = "It performs an automatic hard registration and adjusts the dose grid.."
+        self.registerButton.toolTip = (
+            "Registers the previous CT automatically and resamples its dose.\n"
+            "If the sliders were moved after Auto-Center, the registration starts from that position.\n"
+            "Otherwise it looks for the best initial position by itself.")
         self.registerButton.setStyleSheet("background-color: #2196F3; color: white; font-weight: bold;")
         preAlignLayout.addRow(self.registerButton)
 
@@ -863,6 +908,9 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._dvh_report = None
         self._metrics_dose = None
         self._eqd2_setup = None
+        self._registration_description = None
+        self.roi_node = None
+        self.quality_combobox.setCurrentIndex(1)
         self.exportPdfButton.enabled = False
         self._hidden_boost_a_node = None
         self._registered_boost_a_node = None
@@ -1506,18 +1554,23 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             # Por ahora solo los ocultamos para no perder el trabajo del usuario.
 
     def onManualOnlyToggled(self, isChecked):
-        """Si el usuario decide usar SOLO alineación manual, desactivamos las opciones de BRAINSFit."""
+        """Si el usuario decide usar SOLO alineación manual, desactivamos las opciones del registro automático."""
         if isChecked:
             self.affine_checkbox.setChecked(False)
             self.deformable_checkbox.setChecked(False)
             self.affine_checkbox.setEnabled(False)
             self.deformable_checkbox.setEnabled(False)
+            self.roi_checkbox.setChecked(False)
+            self.roi_checkbox.setEnabled(False)
+            self.quality_combobox.setEnabled(False)
             self.advanced_rotation_checkbox.setEnabled(True)  # Permitir rotación manual
             self.registerButton.text = "Apply Manual Alignment & Resample Dose"
             self.registerButton.setStyleSheet("background-color: #d35400; color: white; font-weight: bold;")  # Naranja
         else:
             self.affine_checkbox.setEnabled(True)
             self.deformable_checkbox.setEnabled(True)
+            self.roi_checkbox.setEnabled(True)
+            self.quality_combobox.setEnabled(True)
             self.registerButton.text = "Auto-Registration and Dose Resample"
             self.registerButton.setStyleSheet(
                 "background-color: #2196F3; color: white; font-weight: bold;")  # Azul original
@@ -1531,6 +1584,75 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self.sliderPitch.value = 0
             self.sliderRoll.value = 0
             self.sliderYaw.value = 0
+
+    # ====================================================================================================
+    #              REGION OF INTEREST (ROI) OF THE AUTOMATIC REGISTRATION
+    # ====================================================================================================
+    def _roiNode(self):
+        """ROI box, or None if it does not exist or was deleted from the scene."""
+        if self.roi_node and not slicer.mrmlScene.IsNodePresent(self.roi_node):
+            self.roi_node = None
+        return self.roi_node
+
+    def _setRoiBounds(self, bounds):
+        node = self._roiNode()
+        if not node:
+            node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsROINode", "Registration_ROI")
+            node.CreateDefaultDisplayNodes()
+            display_node = node.GetDisplayNode()
+            display_node.SetFillVisibility(False)
+            display_node.SetHandlesInteractive(True)
+            # The registration uses a box aligned with the patient axes
+            display_node.SetRotationHandleVisibility(False)
+            display_node.SetPointLabelsVisibility(False)
+            display_node.SetPropertiesLabelVisibility(False)
+            self.roi_node = node
+        node.SetXYZ([(bounds[2 * i] + bounds[2 * i + 1]) / 2.0 for i in range(3)])
+        node.SetRadiusXYZ([(bounds[2 * i + 1] - bounds[2 * i]) / 2.0 for i in range(3)])
+
+    def onRoiToggled(self, isChecked):
+        self.roi_widget.setVisible(isChecked)
+        if isChecked and not self._roiNode():
+            fixed_ct = self.fixed_ct_selector.currentNode()
+            if not fixed_ct:
+                slicer.util.warningDisplay("Select the current CT in Panel 1 before using the region of interest.",
+                                           windowTitle="Region of Interest")
+                self.roi_checkbox.setChecked(False)
+                return
+            try:
+                self._setRoiBounds(self.logic.defaultRoiBounds(fixed_ct))
+            except Exception as e:
+                slicer.util.errorDisplay(f"The box could not be created:\n{e}", windowTitle="Region of Interest")
+                self.roi_checkbox.setChecked(False)
+                return
+        if self._roiNode():
+            self.roi_node.GetDisplayNode().SetVisibility(isChecked)
+
+    def onFitRoiToStructures(self):
+        node = self.fixed_rtstruct_selector.currentNode()
+        display_node = node.GetDisplayNode() if node else None
+        box = vtk.vtkBoundingBox()
+        if display_node and display_node.GetVisibility():
+            segmentation = node.GetSegmentation()
+            for i in range(segmentation.GetNumberOfSegments()):
+                segment_id = segmentation.GetNthSegmentID(i)
+                if display_node.GetSegmentVisibility(segment_id):
+                    bounds = [0.0] * 6
+                    segmentation.GetSegment(segment_id).GetBounds(bounds)
+                    if bounds[0] <= bounds[1]:
+                        box.AddBounds(bounds)
+        if not box.IsValid():
+            slicer.util.warningDisplay("There are no visible RT2 (current) structures.\n\n"
+                                       "In Panel 3, show only the structure of interest (for example the PTV).",
+                                       windowTitle="Region of Interest")
+            return
+        box.Inflate(self.roi_margin_spinbox.value)
+        bounds = [0.0] * 6
+        box.GetBounds(bounds)
+        self._setRoiBounds(bounds)
+        self.roi_node.GetDisplayNode().SetVisibility(True)
+        slicer.modules.markups.logic().JumpSlicesToLocation(*[(bounds[2 * i] + bounds[2 * i + 1]) / 2.0
+                                                              for i in range(3)], True)
 
     # ====================================================================================================
     #              BOTON CALCULO EQD2
@@ -1622,6 +1744,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self._eqd2_setup = {
                 "eqd2_id": resultado.GetID(),
                 "bio_config": current_bio_setup,
+                "registration": self._registration_description,
                 "dose_a": dose_a_node.GetName(), "dose_b": dose_b_node.GetName(),
                 "fx_a": fx_a, "fx_b": fx_b,
                 "boost_a": boost_a_node.GetName() if boost_a_node else None, "fx_boost_a": fx_boost_a,
@@ -1795,6 +1918,20 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                                      windowTitle="Manual Alignment Required")
             return
 
+        roi_bounds = None
+        if self.roi_checkbox.isChecked() and not use_manual_only:
+            if not self._roiNode():
+                slicer.util.errorDisplay("The box of the region of interest was deleted.\n\n"
+                                         "Uncheck and check the ROI option to create it again.",
+                                         windowTitle="Region of Interest")
+                return
+            roi_bounds = [0.0] * 6
+            self.roi_node.GetRASBounds(roi_bounds)
+
+        # Moving the sliders means that the user chose the starting position
+        manually_adjusted = any(slider.value != 0 for slider in (self.sliderX, self.sliderY, self.sliderZ,
+                                                                 self.sliderPitch, self.sliderRoll, self.sliderYaw))
+
         # =======================================================
         # BARRERA DE SEGURIDAD INTERLOCK (Anti-Error Humano)
         # =======================================================
@@ -1812,7 +1949,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             if use_manual_only:
                 slicer.util.showStatusMessage("Applying Manual Alignment & Resampling Dose...")
             elif use_deformable:
-                slicer.util.showStatusMessage("Running Deformable Registration (May take minutes)...")
+                slicer.util.showStatusMessage("Running Deformable Registration...")
             else:
                 slicer.util.showStatusMessage("Running Rigid Registration...")
 
@@ -1829,11 +1966,18 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 use_affine=use_affine,
                 manual_transform=self.manual_transform_node,
                 use_manual_only=use_manual_only,
-                moving_boost_dose=boost_rt1_node
+                moving_boost_dose=boost_rt1_node,
+                roi_bounds=roi_bounds,
+                quality=self.quality_combobox.itemData(self.quality_combobox.currentIndex),
+                manually_adjusted=manually_adjusted
             )
 
             if not aligned_dose_node:
-                return  # Si falló algo en la lógica, paramos.
+                # Cancelled: nothing was changed in the scene
+                slicer.util.showStatusMessage("Registration cancelled.")
+                return
+            self._registration_description = self.logic.registrationDescription(
+                use_manual_only, use_affine, use_deformable, roi_bounds is not None)
 
             # =======================================================
             # 2.5 ALINEAR, DIFERENCIAR Y RENOMBRAR ESTRUCTURAS MÓVILES
@@ -1885,7 +2029,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 
             slicer.util.showStatusMessage("Registration and Dose resampling completed!")
             slicer.util.infoDisplay(
-                "Successful alignment.\n\nLook for the new Dose volumes with the suffix '_Resampled' in your Base Dose (RT1) list to perform the calculation.",
+                "Successful alignment.\n\n" + self.logic.registrationSummary() + "Look for the new Dose volumes with the suffix '_Resampled' in your Base Dose (RT1) list to perform the calculation.",
                 windowTitle="RadReirradiation FastReg")
 
         except Exception as e:
@@ -3342,7 +3486,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             "date_rt2": date_rt2,
             "elapsed": elapsed,
             "rtstruct": rtstruct_node.GetName() if rtstruct_node else "N/A",
-            "registration": self._reportRegistration(setup["dose_a"], setup["dose_b"]),
+            "registration": self._reportRegistration(setup),
             "setup": setup,
             "metrics_dose": metrics_dose[1],
             # The volume used for the table, which may differ from the current value of the control
@@ -3363,6 +3507,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         boost_b = self.boost_b_checkbox.isChecked()
         return {
             "bio_config": self.getBiologicalConfiguration(),
+            "registration": self._registration_description,
             "dose_a": name(self.dose_a_selector.currentNode()),
             "dose_b": name(self.dose_b_selector.currentNode()),
             "fx_a": self.fractions_a_spinbox.value,
@@ -3373,16 +3518,11 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             "fx_boost_b": self.fractions_boost_b_spinbox.value,
         }
 
-    def _reportRegistration(self, dose_a_name, dose_b_name):
-        if "_Resampled" not in dose_a_name and "_Resampled" not in dose_b_name:
+    @staticmethod
+    def _reportRegistration(setup):
+        if "_Resampled" not in setup["dose_a"] and "_Resampled" not in setup["dose_b"]:
             return "Native DICOM Coordinates"
-        if self.manual_only_checkbox.isChecked():
-            return "Manual Alignment & Resampled"
-        if self.deformable_checkbox.isChecked():
-            return "Auto-Registration (Deformable B-Spline) & Resampled"
-        if self.affine_checkbox.isChecked():
-            return "Auto-Registration (Affine) & Resampled"
-        return "Auto-Registration (Rigid) & Resampled"
+        return setup["registration"] or "Unspecified method & Resampled"
 
     def _reportDates(self):
         """Study dates (from the titles of Panel 1) and time between them."""
@@ -3440,6 +3580,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
 class RadReirradiationLogic(ScriptedLoadableModuleLogic):
     def __init__(self):
         ScriptedLoadableModuleLogic.__init__(self)
+        # Quality indicators of the last automatic registration
+        self.last_registration_stats = None
 
     # ==========================================================
     # FAST LOAD
@@ -3639,68 +3781,43 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
         return " | ".join(parts)
 
     def runFastRegistration(self, fixed_ct, moving_ct, moving_dose, fixed_dose, use_deformable=False, use_affine=False,
-                            manual_transform=None, use_manual_only=False, moving_boost_dose=None):
+                            manual_transform=None, use_manual_only=False, moving_boost_dose=None,
+                            roi_bounds=None, quality="standard", manually_adjusted=False):
         # ==========================================================
         # UX: INICIAR VENTANA DE CARGA Y CURSOR DE ESPERA
         # ==========================================================
         slicer.app.setOverrideCursor(qt.Qt.WaitCursor)
         progress = slicer.util.createProgressDialog(
             parent=slicer.util.mainWindow(),
-            labelText="Calculating Image Registration......\nPlease wait, Slicer will appear frozen for a couple of minutes.",
+            labelText="Preparing the registration...",
             windowTitle="RadReirradiation Processing",
-            value=0, maximum=0
+            value=0, maximum=0 if use_manual_only else 100
         )
+        progress.setWindowModality(qt.Qt.ApplicationModal)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        if use_manual_only:
+            progress.setCancelButton(None)
         progress.show()
         slicer.app.processEvents()
 
         try:
             # ==========================================================
-            # 1 AL 6: EJECUTAR MOTOR DE REGISTRO (BRAINSFit)
+            # 1 AL 6: EJECUTAR MOTOR DE REGISTRO (RadReirradiationLib)
             # ==========================================================
             final_transform = None
             is_manual_active = (manual_transform is not None) and (
                         moving_ct.GetParentTransformNode() == manual_transform)
 
+            self.last_registration_stats = None
             if not use_manual_only:
-                transform_name = f"Transform_{moving_ct.GetName()}_to_{fixed_ct.GetName()}"
-                final_transform = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTransformNode", transform_name)
-
-                fases_registro = ["Rigid"]
-                if use_affine:
-                    fases_registro.append("Affine")
-                if use_deformable:
-                    fases_registro.append("BSpline")
-
-                t_types = ",".join(fases_registro)
-                tasa_muestreo = 0.01 if use_deformable else 0.02
-
-                parameters = {
-                    "fixedVolume": fixed_ct.GetID(),
-                    "movingVolume": moving_ct.GetID(),
-                    "transformType": t_types,
-                    "maskProcessingMode": "NOMASK",
-                    "samplingPercentage": tasa_muestreo,
-                    "numberOfIterations": 500,
-                    "minimumStepLength": 0.005,
-                }
-
-                if is_manual_active:
-                    parameters["initialTransform"] = manual_transform.GetID()
-                    parameters["initializeTransformMode"] = "Off"
-                else:
-                    parameters["initializeTransformMode"] = "useGeometryAlign"
-
-                if use_deformable:
-                    parameters["bsplineTransform"] = final_transform.GetID()
-                    parameters["splineGridSize"] = [5, 5, 5]
-                else:
-                    parameters["linearTransform"] = final_transform.GetID()
-
-                brainsFit = slicer.modules.brainsfit
-                cliNode = slicer.cli.runSync(brainsFit, None, parameters)
-
-                if cliNode.GetStatus() & cliNode.ErrorsMask:
-                    raise ValueError("The image registration engine (BRAINSFit) failed.")
+                final_transform = self._registerCts(fixed_ct, moving_ct, manual_transform if is_manual_active else None,
+                                                    manually_adjusted, roi_bounds, use_affine, use_deformable, quality,
+                                                    progress)
+                if not final_transform:
+                    return None, None, None  # Cancelled by the user
+                progress.setLabelText("Resampling the dose...")
+                slicer.app.processEvents()
 
             # ==========================================================
             # 7. MOVER LA DOSIS BASE (BRAINSResample)
@@ -3782,6 +3899,123 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
         finally:
             progress.close()
             slicer.app.restoreOverrideCursor()
+
+    # RAS (Slicer) <-> LPS (DICOM, SimpleITK)
+    _RAS_LPS = (-1.0, -1.0, 1.0, 1.0)
+
+    @staticmethod
+    def _sitkImageFromVolume(node):
+        """CT as SimpleITK image in LPS, without the transform applied to the node."""
+        import numpy as np
+        import SimpleITK as sitk
+        matrix = vtk.vtkMatrix4x4()
+        node.GetIJKToRASMatrix(matrix)
+        ijk_to_lps = np.diag(RadReirradiationLogic._RAS_LPS) @ slicer.util.arrayFromVTKMatrix(matrix)
+        spacing = np.linalg.norm(ijk_to_lps[:3, :3], axis=0)
+        image = sitk.GetImageFromArray(slicer.util.arrayFromVolume(node))
+        image.SetSpacing(spacing.tolist())
+        image.SetOrigin(ijk_to_lps[:3, 3].tolist())
+        image.SetDirection((ijk_to_lps[:3, :3] / spacing).ravel().tolist())
+        return image
+
+    def defaultRoiBounds(self, fixed_ct):
+        """Initial box of the region of interest, as RAS bounds."""
+        from RadReirradiationLib import registration
+        low, high = registration.defaultRoi(self._sitkImageFromVolume(fixed_ct))
+        return [-high[0], -low[0], -high[1], -low[1], low[2], high[2]]
+
+    def _registerCts(self, fixed_ct, moving_ct, manual_transform, manually_adjusted, roi_bounds, use_affine,
+                     use_deformable, quality, progress):
+        """Automatic registration. Returns the transform node (moving to fixed), or None if the user cancelled."""
+        import numpy as np
+        from RadReirradiationLib import registration
+        flip = np.diag(self._RAS_LPS)
+
+        start = None
+        if manual_transform:
+            matrix = vtk.vtkMatrix4x4()
+            manual_transform.GetMatrixTransformFromParent(matrix)
+            start = flip @ slicer.util.arrayFromVTKMatrix(matrix) @ flip
+
+        roi = None
+        if roi_bounds:
+            # Left-right and antero-posterior axes are opposite in RAS and LPS
+            r = roi_bounds
+            roi = ([-r[1], -r[3], r[4]], [-r[0], -r[2], r[5]])
+
+        def onProgress(percent, message):
+            progress.setValue(percent)
+            progress.setLabelText(message)
+            slicer.app.processEvents()
+            return not progress.wasCanceled
+
+        try:
+            result = registration.register(
+                self._sitkImageFromVolume(fixed_ct), self._sitkImageFromVolume(moving_ct), start=start,
+                search=not (manual_transform and manually_adjusted), roi=roi, affine=use_affine,
+                deformable=use_deformable, quality=quality, progress=onProgress)
+        except registration.RegistrationCancelled:
+            return None
+        self.last_registration_stats = result.stats
+        logging.info(f"RadReirradiation registration: {result.stats}")
+
+        node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTransformNode",
+                                                  f"Transform_{moving_ct.GetName()}_to_{fixed_ct.GetName()}")
+        linear = slicer.util.vtkMatrixFromArray(flip @ result.linear @ flip)
+        if result.field is None:
+            node.SetMatrixTransformFromParent(linear)
+        else:
+            transform = vtk.vtkGeneralTransform()
+            transform.PostMultiply()
+            transform.Concatenate(self._gridTransformFromField(result.field))
+            transform.Concatenate(linear)
+            node.SetAndObserveTransformFromParent(transform)
+        return node
+
+    @staticmethod
+    def _gridTransformFromField(field):
+        """Displacement field of SimpleITK (LPS) as grid transform of Slicer (RAS)."""
+        import numpy as np
+        import SimpleITK as sitk
+        from vtk.util import numpy_support
+        vectors = sitk.GetArrayFromImage(field) * np.array([-1.0, -1.0, 1.0])
+        grid = vtk.vtkImageData()
+        grid.SetDimensions(field.GetSize())
+        grid.SetSpacing(field.GetSpacing())
+        origin = field.GetOrigin()
+        grid.SetOrigin(-origin[0], -origin[1], origin[2])
+        scalars = numpy_support.numpy_to_vtk(vectors.reshape(-1, 3), deep=True, array_type=vtk.VTK_DOUBLE)
+        grid.GetPointData().SetScalars(scalars)
+        direction = vtk.vtkMatrix4x4()
+        direction.SetElement(0, 0, -1.0)
+        direction.SetElement(1, 1, -1.0)
+        transform = slicer.vtkOrientedGridTransform()
+        transform.SetDisplacementGridData(grid)
+        transform.SetGridDirectionMatrix(direction)
+        transform.SetInterpolationModeToLinear()
+        return transform
+
+    @staticmethod
+    def registrationDescription(manual_only, affine, deformable, roi):
+        """Text of the PDF report."""
+        if manual_only:
+            return "Manual Alignment & Resampled"
+        method = "Deformable" if deformable else "Affine" if affine else "Rigid"
+        return f"Auto-Registration ({method}{', limited to ROI' if roi else ''}) & Resampled"
+
+    def registrationSummary(self):
+        """Indicators of the last automatic registration, to guide the visual check."""
+        stats = self.last_registration_stats
+        if not stats:
+            return ""
+        lines = [f"CT similarity in the registered region (0 to 1): {stats['final_similarity']:.2f}"]
+        if "max_displacement" in stats:
+            lines[0] += f" (rigid only: {stats['linear_similarity']:.2f})"
+            lines.append(f"Local deformation: mean {stats['mean_displacement']:.1f} mm, "
+                         f"maximum {stats['max_displacement']:.1f} mm")
+            lines.append(f"Local volume change (Jacobian): {stats['min_jacobian']:.2f} to {stats['max_jacobian']:.2f}")
+        lines.append(f"Time: {stats['seconds']:.0f} s")
+        return "\n".join(lines) + "\n\nThese values do not replace the visual check of the fusion.\n\n"
 
     def _getSegmentAndNode(self, structure_name):
         """Busca en todos los RTSTRUCTs de la escena la estructura por su nombre."""
