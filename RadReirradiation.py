@@ -374,15 +374,22 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.roi_checkbox.setToolTip(
             "Shows a box on the current CT. The rigid registration is refined using only the anatomy inside it, and\n"
             "the deformable registration only changes the anatomy inside it (it fades out smoothly around the box).\n"
-            "Drag the handles of the box in the slice views to adjust it.")
+            "Drag the handles of the box in the slice views to adjust it. The box is hidden when the registration\n"
+            "finishes and shown again with Auto-Center CTs.")
         preAlignLayout.addRow(self.roi_checkbox)
 
         self.roi_widget = qt.QWidget()
         roi_layout = qt.QHBoxLayout(self.roi_widget)
         roi_layout.setContentsMargins(20, 0, 0, 0)
-        self.roi_fit_button = qt.QPushButton("Fit Box to Visible RT2 Structures")
+        self.roi_fit_button = qt.QPushButton("Fit Box to Structure...")
         self.roi_fit_button.setToolTip(
-            "Places the box around the RT2 (current) structures that are visible, for example only the PTV.")
+            "Places the box around one of the loaded structures plus the margin. The PTVs of RT2 (current) are\n"
+            "listed first. The structures do not need to be visible.")
+        self.roi_fit_menu = qt.QMenu(self.roi_fit_button)
+        self.roi_fit_menu.setStyleSheet("QMenu { menu-scrollable: 1; }")
+        self.roi_fit_rt1_menu = qt.QMenu("RT1 (Previous)", self.roi_fit_menu)
+        self.roi_fit_rt1_menu.setStyleSheet("QMenu { menu-scrollable: 1; }")
+        self.roi_fit_button.setMenu(self.roi_fit_menu)
         self.roi_margin_spinbox = qt.QSpinBox()
         self.roi_margin_spinbox.setRange(0, 100)
         self.roi_margin_spinbox.setSingleStep(5)
@@ -395,7 +402,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         preAlignLayout.addRow(self.roi_widget)
         self.roi_node = None
         self.roi_checkbox.connect('toggled(bool)', self.onRoiToggled)
-        self.roi_fit_button.connect('clicked(bool)', self.onFitRoiToStructures)
+        # The list is built when it is opened, so it always has the structures loaded at that moment
+        self.roi_fit_menu.connect('aboutToShow()', self._updateRoiFitMenu)
 
         # Quality of the automatic registration
         self.quality_combobox = qt.QComboBox()
@@ -1448,6 +1456,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             moving_ct.SetAndObserveTransformNodeID(self.manual_transform_node.GetID())
             self._attachPreviousStructuresToManualAlignment()
             self._alignment_pending = True
+            self._setRoiVisible(self.roi_checkbox.isChecked())  # Hidden by the previous registration
 
             slicer.util.setSliceViewerLayers(background=fixed_ct, foreground=moving_ct, foregroundOpacity=0.5)
             slicer.modules.markups.logic().JumpSlicesToLocation(cf[0], cf[1], cf[2], True)
@@ -1625,32 +1634,105 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 slicer.util.errorDisplay(f"The box could not be created:\n{e}", windowTitle="Region of Interest")
                 self.roi_checkbox.setChecked(False)
                 return
-        if self._roiNode():
-            self.roi_node.GetDisplayNode().SetVisibility(isChecked)
+        self._setRoiVisible(isChecked)
 
-    def onFitRoiToStructures(self):
-        node = self.fixed_rtstruct_selector.currentNode()
-        display_node = node.GetDisplayNode() if node else None
+    def _setRoiVisible(self, visible):
+        if self._roiNode():
+            self.roi_node.GetDisplayNode().SetVisibility(visible)
+
+    @staticmethod
+    def _targetsFirst(name):
+        """Sorting key: PTVs, other target volumes and then the rest, in alphabetical order."""
+        upper = name.upper()
+        group = 0 if "PTV" in upper else 1 if any(t in upper for t in ("CTV", "GTV", "ITV")) else 2
+        return group, upper
+
+    def _segmentsForRoi(self, node):
+        """Structures of the node as (node, segment id, name), the most probable targets first."""
+        if not node:
+            return []
+        segmentation = node.GetSegmentation()
+        ids = [segmentation.GetNthSegmentID(i) for i in range(segmentation.GetNumberOfSegments())]
+        segments = [(node, segment_id, segmentation.GetSegment(segment_id).GetName()) for segment_id in ids]
+        return sorted(segments, key=lambda segment: self._targetsFirst(segment[2]))
+
+    def _updateRoiFitMenu(self):
+        current = self._segmentsForRoi(self.fixed_rtstruct_selector.currentNode())
+        previous = self._segmentsForRoi(self._previousStructures())
+
+        def add(menu, text, segments):
+            action = menu.addAction(text.replace("&", "&&"))
+            action.connect('triggered(bool)', lambda checked=False: self.onFitRoiToSegments(segments))
+
+        def addAll(menu, text, segments):
+            # Body, couch and similar structures would make the box as large as the CT
+            segments = [s for s in segments if not self.logic.isBulkyStructure(re.sub("_PREV$", "", s[2]))]
+            if segments:
+                add(menu, text, segments)
+
+        self.roi_fit_menu.clear()
+        self.roi_fit_rt1_menu.clear()
+        for menu, segments, label in ((self.roi_fit_menu, current, "RT2"), (self.roi_fit_rt1_menu, previous, "RT1")):
+            for segment in segments:
+                add(menu, segment[2], [segment])
+            if segments:
+                menu.addSeparator()
+                addAll(menu, f"All {label} Structures", segments)
+        if previous:
+            if current:
+                addAll(self.roi_fit_menu, "All Structures (RT1 + RT2)", current + previous)
+            self.roi_fit_menu.addMenu(self.roi_fit_rt1_menu)
+        if not current and not previous:
+            self.roi_fit_menu.addAction("No structures loaded").setEnabled(False)
+
+    @staticmethod
+    def _segmentBounds(node, segment_id):
+        """Bounds of one structure without the transform of the node, or None if it is empty.
+
+        vtkSegment.GetBounds is not valid here: a labelmap can be shared by several structures, and then it
+        returns the bounds of all of them."""
+        segment = node.GetSegmentation().GetSegment(segment_id)
+        if not segment:
+            return None
+        converter = slicer.vtkSegmentationConverter
+        for name in (converter.GetSegmentationPlanarContourRepresentationName(),
+                     converter.GetSegmentationClosedSurfaceRepresentationName()):
+            contours = segment.GetRepresentation(name)
+            if contours and contours.GetNumberOfPoints() > 0:
+                return contours.GetBounds()
+        # Structures without contours, e.g. painted in the Segment Editor
+        labelmap = slicer.vtkOrientedImageData()
+        extent = [0, -1, 0, -1, 0, -1]
+        if (not node.GetBinaryLabelmapRepresentation(segment_id, labelmap)
+                or not slicer.vtkOrientedImageDataResample.CalculateEffectiveExtent(labelmap, extent)):
+            return None
+        labelmap.SetExtent(extent)
+        bounds = [0.0] * 6
+        labelmap.GetBounds(bounds)
+        return bounds
+
+    def onFitRoiToSegments(self, segments):
+        """Places the box around the structures, in their current position, plus the margin."""
         box = vtk.vtkBoundingBox()
-        if display_node and display_node.GetVisibility():
-            segmentation = node.GetSegmentation()
-            for i in range(segmentation.GetNumberOfSegments()):
-                segment_id = segmentation.GetNthSegmentID(i)
-                if display_node.GetSegmentVisibility(segment_id):
-                    bounds = [0.0] * 6
-                    segmentation.GetSegment(segment_id).GetBounds(bounds)
-                    if bounds[0] <= bounds[1]:
-                        box.AddBounds(bounds)
+        for node, segment_id, _ in segments:
+            bounds = self._segmentBounds(node, segment_id)
+            if not bounds:
+                continue
+            # RT1 structures are moved by the alignment
+            to_world = vtk.vtkGeneralTransform()
+            slicer.vtkMRMLTransformNode.GetTransformBetweenNodes(node.GetParentTransformNode(), None, to_world)
+            for x in bounds[0:2]:
+                for y in bounds[2:4]:
+                    for z in bounds[4:6]:
+                        box.AddPoint(to_world.TransformPoint(x, y, z))
         if not box.IsValid():
-            slicer.util.warningDisplay("There are no visible RT2 (current) structures.\n\n"
-                                       "In Panel 3, show only the structure of interest (for example the PTV).",
-                                       windowTitle="Region of Interest")
+            slicer.util.warningDisplay("The selected structure has no contours.", windowTitle="Region of Interest")
             return
         box.Inflate(self.roi_margin_spinbox.value)
         bounds = [0.0] * 6
         box.GetBounds(bounds)
         self._setRoiBounds(bounds)
-        self.roi_node.GetDisplayNode().SetVisibility(True)
+        self._setRoiVisible(True)
         slicer.modules.markups.logic().JumpSlicesToLocation(*[(bounds[2 * i] + bounds[2 * i + 1]) / 2.0
                                                               for i in range(3)], True)
 
@@ -2022,6 +2104,9 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             self._hidden_boost_a_node = aligned_boost_node
             self._registered_boost_a_node = boost_rt1_node
             self._alignment_pending = False
+
+            # The box is only needed to register; its position is kept to repeat the registration
+            self._setRoiVisible(False)
 
             # Restaurar la estructura que el usuario estaba visualizando
             if estructura_visualizacion_activa:
