@@ -47,6 +47,10 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._registered_boost_a_node = None
         # True while the RT1 CT and structures are in a manual position that the resampled dose does not have yet
         self._alignment_pending = False
+        # Data for the PDF report: DVH as last shown, dose of the metrics and settings used for the EQD2
+        self._dvh_report = None
+        self._metrics_dose = None
+        self._eqd2_setup = None
 
     def setup(self):
         ScriptedLoadableModuleWidget.setup(self)
@@ -856,6 +860,10 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self._dvh_chart_node = None
         self._dvh_series_ids = []
         self.eqd2_node = None
+        self._dvh_report = None
+        self._metrics_dose = None
+        self._eqd2_setup = None
+        self.exportPdfButton.enabled = False
         self._hidden_boost_a_node = None
         self._registered_boost_a_node = None
         self._alignment_pending = False
@@ -1610,6 +1618,15 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             # 5. ACTUALIZACIÓN VISUAL POST-CÁLCULO
             # ==========================================================
             self.eqd2_node = resultado
+            # The PDF report documents these settings, even if the controls are edited afterwards
+            self._eqd2_setup = {
+                "eqd2_id": resultado.GetID(),
+                "bio_config": current_bio_setup,
+                "dose_a": dose_a_node.GetName(), "dose_b": dose_b_node.GetName(),
+                "fx_a": fx_a, "fx_b": fx_b,
+                "boost_a": boost_a_node.GetName() if boost_a_node else None, "fx_boost_a": fx_boost_a,
+                "boost_b": boost_b_node.GetName() if boost_b_node else None, "fx_boost_b": fx_boost_b,
+            }
             self.initColorwashControls()
 
             if hasattr(self, 'exportButton'):
@@ -2291,6 +2308,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                             row += 1
 
         slicer.util.showStatusMessage(f"Metrics generated successfully with DMax at {dmax_cc}cc!")
+        self._metrics_dose = (eqd2_dose_node.GetID(), eqd2_dose_node.GetName())
         self.exportPdfButton.enabled = True #habilitar exportacion de PDF
 
     def onGenerateDVH(self):
@@ -2338,6 +2356,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             if node is not None:
                 slicer.mrmlScene.RemoveNode(node)
         self._dvh_series_ids = []
+        self._dvh_report = None
 
         # ==========================================================
         # 1. RECOLECCIÓN DE DATOS: Escanear todas las estructuras
@@ -2515,6 +2534,12 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         plotViewNode.SetPlotChartNodeID(plotChartNode.GetID())
 
         self._dvh_chart_node = plotChartNode
+        self._dvh_report = {
+            "dose": (eqd2_dose_node.GetID(), eqd2_dose_node.GetName()),
+            "y_title": plotChartNode.GetYAxisTitle(),
+            "curves": [{key: c[key] for key in ("name", "color", "previous", "bins", "vols")}
+                       for c in curvas_a_dibujar],
+        }
         self.addObserver(plotChartNode, vtk.vtkCommand.ModifiedEvent, self._onDvhChartModified)
 
         self.applyDvhLegendStyle()
@@ -2747,6 +2772,11 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         if hasattr(self, 'metrics_table') and self.metrics_table is not None:
             self.metrics_table.clearContents()
             self.metrics_table.setRowCount(0)
+
+        # The PDF report never shows results of a previous calculation
+        self._dvh_report = None
+        self._metrics_dose = None
+        self.exportPdfButton.enabled = False
 
             # ---------------------------------------------------------
         # 2. LIMPIAR EL GRÁFICO DVH (Corregido para Slicer 5+)
@@ -3238,264 +3268,146 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 pass  # Silencio absoluto ante errores
 
     def onExportPdfClicked(self):
-        """Recopila los datos del análisis, genera una plantilla HTML robusta y la exporta como PDF nativo mediante Qt."""
-        import qt
+        """Collects the data of the analysis and writes the clinical report as a PDF."""
         import datetime
-        import os
-        import slicer
-        import re
 
-        # 1. Pedir al usuario dónde guardar el PDF
-        default_name = f"RadReirradiation_Report_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+        now = datetime.datetime.now()
+        default_name = f"RadReirradiation_Report_{now.strftime('%Y%m%d_%H%M%S')}.pdf"
         save_path = qt.QFileDialog.getSaveFileName(None, "Save Clinical Report", default_name, "PDF Files (*.pdf)")
         if not save_path:
             return
 
         slicer.util.showStatusMessage("Generating PDF Report...")
         slicer.app.processEvents()
-
-        # ==========================================
-        # 2. RECOPILACIÓN DE DATOS DE LA INTERFAZ
-        # ==========================================
-        date_str = datetime.datetime.now().strftime("%B %d, %Y - %H:%M:%S")
-
-        dose_a_node = self.dose_a_selector.currentNode() if hasattr(self, 'dose_a_selector') else None
-        dose_b_node = self.dose_b_selector.currentNode() if hasattr(self, 'dose_b_selector') else None
-
-        dose_a_name = dose_a_node.GetName() if dose_a_node else "N/A"
-        dose_b_name = dose_b_node.GetName() if dose_b_node else "N/A"
-
-        rtstruct_name = "N/A"
-        if hasattr(self, 'rtstruct_selector') and self.rtstruct_selector.currentNode():
-            rtstruct_name = self.rtstruct_selector.currentNode().GetName()
-
-        # Identificar qué tipo de registro se utilizó validando el nombre del volumen
-        is_resampled = "_Resampled" in dose_a_name or "_Resampled" in dose_b_name
-
-        # Leer el estado exacto de las casillas de la interfaz
-        is_manual_ui = self.manual_only_checkbox.isChecked() if hasattr(self, 'manual_only_checkbox') else False
-        is_affine = self.affine_checkbox.isChecked() if hasattr(self, 'affine_checkbox') else False
-        is_deformable = self.deformable_checkbox.isChecked() if hasattr(self, 'deformable_checkbox') else False
-
-        # Lógica de asignación para el reporte PDF
-        if is_resampled:
-            if is_manual_ui:
-                registration_status = "Manual Alignment & Resampled"
-            else:
-                if is_deformable:
-                    registration_status = "Auto-Registration (Deformable B-Spline) & Resampled"
-                elif is_affine:
-                    registration_status = "Auto-Registration (Affine) & Resampled"
-                else:
-                    registration_status = "Auto-Registration (Rigid) & Resampled"
-        else:
-            registration_status = "Native DICOM Coordinates"
-
-        # --- CORRECCIÓN LÓGICA: EXTRACCIÓN DE FECHAS Y CÁLCULO DE TIEMPO ---
-        date_rt1_str = "Unknown Date"
-        date_rt2_str = "Unknown Date"
-        elapsed_time_str = "N/A"
-
-        # Nueva expresión regular para capturar solo la fecha sin importar qué haya antes
-        if hasattr(self, 'rt1_groupBox'):
-            match = re.search(r'Date:\s*(\d{4}-\d{2}-\d{2})', self.rt1_groupBox.title)
-            if match: date_rt1_str = match.group(1).strip()
-
-        if hasattr(self, 'rt2_groupBox'):
-            match = re.search(r'Date:\s*(\d{4}-\d{2}-\d{2})', self.rt2_groupBox.title)
-            if match: date_rt2_str = match.group(1).strip()
-
-        # Calculamos los meses/días transcurridos automáticamente
         try:
-            if date_rt1_str != "Unknown Date" and date_rt2_str != "Unknown Date":
-                d1 = datetime.datetime.strptime(date_rt1_str, "%Y-%m-%d")
-                d2 = datetime.datetime.strptime(date_rt2_str, "%Y-%m-%d")
-
-                delta = abs((d2 - d1).days)
-                months = delta // 30
-                if months > 0:
-                    elapsed_time_str = f"{months} months ({delta} days)"
-                else:
-                    elapsed_time_str = f"{delta} days"
+            data = self._collectReportData()
+            data["date"] = now.strftime("%B %d, %Y - %H:%M:%S")
+            _ClinicalReport(data).write(save_path)
         except Exception as e:
-            pass
-
-            # --- NUEVO: EXTRACCIÓN DE PARÁMETROS DEL BOOST SECUENCIAL ---
-        boost_a_html = ""
-        boost_b_html = ""
-        frac_boost_a_html = ""
-        frac_boost_b_html = ""
-
-        # Comprobamos Boost RT1
-        if hasattr(self, 'boost_a_checkbox') and self.boost_a_checkbox.isChecked():
-            b_node = self.moving_boost_dose_selector.currentNode() if hasattr(self,
-                                                                              'moving_boost_dose_selector') else None
-            b_name = b_node.GetName() if b_node else "N/A"
-            b_frac = self.fractions_boost_a_spinbox.value if hasattr(self, 'fractions_boost_a_spinbox') else "N/A"
-
-            boost_a_html = f"<tr><td>Previous Boost Dose (RT1)</td><td>{b_name}</td></tr>"
-            frac_boost_a_html = f"<tr><td>Boost Fractions Delivered (RT1)</td><td>{b_frac}</td></tr>"
-            dose_a_name = f"{dose_a_name} (Base)"  # Aclaramos en el PDF que la primera es la base
-
-        # Comprobamos Boost RT2
-        if hasattr(self, 'boost_b_checkbox') and self.boost_b_checkbox.isChecked():
-            b_node2 = self.fixed_boost_dose_selector.currentNode() if hasattr(self,
-                                                                              'fixed_boost_dose_selector') else None
-            b_name2 = b_node2.GetName() if b_node2 else "N/A"
-            b_frac2 = self.fractions_boost_b_spinbox.value if hasattr(self, 'fractions_boost_b_spinbox') else "N/A"
-
-            boost_b_html = f"<tr><td>Planned Boost Dose (RT2)</td><td>{b_name2}</td></tr>"
-            frac_boost_b_html = f"<tr><td>Boost Fractions Planned (RT2)</td><td>{b_frac2}</td></tr>"
-            dose_b_name = f"{dose_b_name} (Base)"
-
-        # Extracción del nombre y ID del paciente
-        patient_name = "Unknown Patient"
-        patient_id = "Unknown ID"
-        if dose_b_node:
-            try:
-                shNode = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
-                item_id = shNode.GetItemByDataNode(dose_b_node)
-                while item_id:
-                    p_name = shNode.GetItemAttribute(item_id, "DICOM.PatientName")
-                    p_id = shNode.GetItemAttribute(item_id, "DICOM.PatientID")
-                    if p_name: patient_name = p_name.replace('^', ' ').strip()
-                    if p_id: patient_id = p_id.strip()
-                    if p_name or p_id: break
-                    item_id = shNode.GetItemParent(item_id)
-            except:
-                pass
-
-        # Parámetros de Fraccionamiento Base
-        frac_a = self.fractions_a_spinbox.value if hasattr(self, 'fractions_a_spinbox') else "N/A"
-        frac_b = self.fractions_b_spinbox.value if hasattr(self, 'fractions_b_spinbox') else "N/A"
-
-        # Restricción Dmax
-        dmax_constraint = self.dmax_volume_spinbox.value if hasattr(self, 'dmax_volume_spinbox') else 0.03
-
-        # Extraer configuración biológica estructura por estructura
-        bio_config = self.getBiologicalConfiguration()
-
-        table_html = ""
-        rows = self.metrics_table.rowCount
-        for row in range(rows):
-            struct_item = self.metrics_table.item(row, 0)
-            dmax_item = self.metrics_table.item(row, 1)
-            mean_item = self.metrics_table.item(row, 2)
-
-            struct_name = struct_item.text() if struct_item else ""
-            dmax_val = dmax_item.text() if dmax_item else ""
-            mean_val = mean_item.text() if mean_item else ""
-
-            if not struct_name: continue
-
-            # Buscar los parámetros biológicos exactos de esta estructura
-            if struct_name in bio_config:
-                assigned_role = bio_config[struct_name]["role"]
-                assigned_ab = f"{bio_config[struct_name]['alpha_beta']} Gy"
-                assigned_rec = f"{bio_config[struct_name]['recovery_percent']} %"
-            else:
-                # Respaldo por si la estructura no estaba en la tabla biológica
-                assigned_role = "Unspecified"
-                assigned_ab = "3.0 Gy (Default)"
-                assigned_rec = "0 % (Default)"
-
-            table_html += f"<tr><td>{struct_name}</td><td>{assigned_role}</td><td>{assigned_ab}</td><td>{assigned_rec}</td><td>{dmax_val}</td><td>{mean_val}</td></tr>"
-
-        # ==========================================
-        # 3. CONSTRUCCIÓN DE LA PLANTILLA HTML
-        # ==========================================
-        html_content = f"""
-        <html>
-        <head>
-            <style>
-                body {{ font-family: Arial, sans-serif; margin: 20px; color: #333; }}
-                h1 {{ color: #2c3e50; text-align: center; border-bottom: 2px solid #2980b9; padding-bottom: 10px; }}
-                h2 {{ color: #2980b9; margin-top: 20px; border-bottom: 1px solid #bdc3c7; }}
-                table {{ width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 0.95em; }}
-                th, td {{ border: 1px solid #ddd; padding: 8px; text-align: left; }}
-                th {{ background-color: #f2f2f2; color: #333; font-weight: bold; }}
-                .meta-info {{ font-size: 0.9em; color: #7f8c8d; text-align: right; }}
-            </style>
-        </head>
-        <body>
-            <h1>RadReirradiation Clinical Report</h1>
-            <div class="meta-info">Report Generated: {date_str}</div>
-
-            <h2>1. Patient Information & Registration</h2>
-            <table>
-                <tr><th>Parameter</th><th>Details</th></tr>
-                <tr><td>Patient Name</td><td>{patient_name}</td></tr>
-                <tr><td>Patient ID</td><td>{patient_id}</td></tr>
-
-                <tr><td>Previous Dose (RT1)</td><td>{dose_a_name}</td></tr>
-                {boost_a_html}
-                <tr><td>Date of Previous Treatment</td><td>{date_rt1_str}</td></tr>
-
-                <tr><td>Planned Dose (RT2)</td><td>{dose_b_name}</td></tr>
-                {boost_b_html}
-                <tr><td>Date of Current Treatment</td><td>{date_rt2_str}</td></tr>
-
-                <tr style="background-color: #f8f9fa; font-weight: bold;">
-                    <td>Elapsed Time Between Treatments</td><td>{elapsed_time_str}</td>
-                </tr>
-                <tr><td>Structure Set (RTSTRUCT)</td><td>{rtstruct_name}</td></tr>
-                <tr><td>Registration Status</td><td>{registration_status}</td></tr>
-            </table>
-
-            <h2>2. Fractionation Parameters</h2>
-            <table>
-                <tr><th>Parameter</th><th>Value</th></tr>
-                <tr><td>Fractions Delivered (RT1)</td><td>{frac_a}</td></tr>
-                {frac_boost_a_html}
-                <tr><td>Fractions Planned (RT2)</td><td>{frac_b}</td></tr>
-                {frac_boost_b_html}
-            </table>
-
-            <h2>3. EQD2 Cumulative Dosimetric Metrics & Biology</h2>
-            <p><strong>DMax Volume Constraint:</strong> {dmax_constraint} cc</p>
-            <table>
-                <tr>
-                    <th>Structure Name</th>
-                    <th>Biological Role</th>
-                    <th>&alpha;/&beta; Ratio</th>
-                    <th>Recovery Applied</th>
-                    <th>DMax (Gy)</th>
-                    <th>Mean Dose (Gy)</th>
-                </tr>
-                {table_html}
-            </table>
-
-            <br><br>
-            <p style="text-align:center; font-size: 0.8em; color: #7f8c8d;">
-    - This report is generated by RadReirradiation for 3D Slicer.<br>
-    - Voxel-based radiobiology and overlap priorities were applied during EQD2 accumulation.<br>
-    - Please review all EQD2 and BED summations clinically before use.
-            </p>
-        </body>
-        </html>
-        """
-
-        # ==========================================
-        # 4. EXPORTACIÓN A PDF MEDIANTE QTextDocument
-        # ==========================================
-        try:
-            document = qt.QTextDocument()
-            document.setHtml(html_content)
-
-            printer = qt.QPrinter(qt.QPrinter.HighResolution)
-            printer.setOutputFormat(qt.QPrinter.PdfFormat)
-            printer.setOutputFileName(save_path)
-
-            printer.setPageSize(qt.QPageSize(qt.QPageSize.A4))
-            printer.setPageMargins(qt.QMarginsF(15, 15, 15, 15), qt.QPageLayout.Millimeter)
-
-            document.print_(printer)
-
-            slicer.util.showStatusMessage("Report successfully saved!")
-            qt.QMessageBox.information(None, "Success", f"Clinical report saved successfully at:\n\n{save_path}")
-
-        except Exception as e:
+            logging.exception("The PDF report could not be generated")
             slicer.util.errorDisplay(f"Failed to generate PDF:\n{str(e)}")
+            return
+        slicer.util.showStatusMessage("Report successfully saved!")
+        qt.QMessageBox.information(None, "Success", f"Clinical report saved successfully at:\n\n{save_path}")
+
+    def _collectReportData(self):
+        """Everything that the PDF report shows, as plain Python data."""
+        metrics_dose = self._metrics_dose or ("", "N/A")
+        setup = self._reportSetup(metrics_dose[0])
+        date_rt1, date_rt2, elapsed = self._reportDates()
+        patient_name, patient_id = self._reportPatient(self.dose_b_selector.currentNode())
+        rtstruct_node = self.rtstruct_selector.currentNode()
+
+        structures = []
+        for row in range(self.metrics_table.rowCount):
+            name, dmax, dmean = [self.metrics_table.item(row, column).text() for column in range(3)]
+            bio = setup["bio_config"].get(name)
+            structures.append({
+                "name": name,
+                "previous": name.endswith("_PREV"),
+                "role": bio["role"] if bio else "Unspecified",
+                "alpha_beta": f"{bio['alpha_beta']:.1f}" if bio else "3.0 (default)",
+                "recovery": f"{bio['recovery_percent']} %" if bio else "0 % (default)",
+                "dmax": dmax,
+                "dmean": dmean,
+            })
+
+        return {
+            "patient_name": patient_name,
+            "patient_id": patient_id,
+            "date_rt1": date_rt1,
+            "date_rt2": date_rt2,
+            "elapsed": elapsed,
+            "rtstruct": rtstruct_node.GetName() if rtstruct_node else "N/A",
+            "registration": self._reportRegistration(setup["dose_a"], setup["dose_b"]),
+            "setup": setup,
+            "metrics_dose": metrics_dose[1],
+            # The volume used for the table, which may differ from the current value of the control
+            "dmax_title": self.metrics_table.horizontalHeaderItem(1).text(),
+            "structures": structures,
+            "dvh": self._reportDvh(metrics_dose[0]),
+        }
+
+    def _reportSetup(self, metrics_dose_id):
+        """Settings used to calculate the EQD2, or the current ones if the dose was not calculated in this session."""
+        if self._eqd2_setup and self._eqd2_setup["eqd2_id"] == metrics_dose_id:
+            return self._eqd2_setup
+
+        def name(node):
+            return node.GetName() if node else "N/A"
+
+        boost_a = self.boost_a_checkbox.isChecked()
+        boost_b = self.boost_b_checkbox.isChecked()
+        return {
+            "bio_config": self.getBiologicalConfiguration(),
+            "dose_a": name(self.dose_a_selector.currentNode()),
+            "dose_b": name(self.dose_b_selector.currentNode()),
+            "fx_a": self.fractions_a_spinbox.value,
+            "fx_b": self.fractions_b_spinbox.value,
+            "boost_a": name(self.moving_boost_dose_selector.currentNode()) if boost_a else None,
+            "fx_boost_a": self.fractions_boost_a_spinbox.value,
+            "boost_b": name(self.fixed_boost_dose_selector.currentNode()) if boost_b else None,
+            "fx_boost_b": self.fractions_boost_b_spinbox.value,
+        }
+
+    def _reportRegistration(self, dose_a_name, dose_b_name):
+        if "_Resampled" not in dose_a_name and "_Resampled" not in dose_b_name:
+            return "Native DICOM Coordinates"
+        if self.manual_only_checkbox.isChecked():
+            return "Manual Alignment & Resampled"
+        if self.deformable_checkbox.isChecked():
+            return "Auto-Registration (Deformable B-Spline) & Resampled"
+        if self.affine_checkbox.isChecked():
+            return "Auto-Registration (Affine) & Resampled"
+        return "Auto-Registration (Rigid) & Resampled"
+
+    def _reportDates(self):
+        """Study dates (from the titles of Panel 1) and time between them."""
+        import datetime
+
+        dates = []
+        for box in (self.rt1_groupBox, self.rt2_groupBox):
+            match = re.search(r'Date:\s*(\d{4}-\d{2}-\d{2})', box.title)
+            dates.append(match.group(1) if match else "Unknown Date")
+        try:
+            first, second = [datetime.datetime.strptime(date, "%Y-%m-%d") for date in dates]
+        except ValueError:
+            return dates[0], dates[1], "N/A"
+        days = abs((second - first).days)
+        months = days // 30
+        return dates[0], dates[1], f"{months} months ({days} days)" if months > 0 else f"{days} days"
+
+    def _reportPatient(self, dose_node):
+        name, patient_id = "Unknown Patient", "Unknown ID"
+        if dose_node:
+            try:
+                hierarchy = slicer.vtkMRMLSubjectHierarchyNode.GetSubjectHierarchyNode(slicer.mrmlScene)
+                item = hierarchy.GetItemByDataNode(dose_node)
+                while item:
+                    dicom_name = hierarchy.GetItemAttribute(item, "DICOM.PatientName")
+                    dicom_id = hierarchy.GetItemAttribute(item, "DICOM.PatientID")
+                    if dicom_name or dicom_id:
+                        name = dicom_name.replace('^', ' ').strip() if dicom_name else name
+                        patient_id = dicom_id.strip() if dicom_id else patient_id
+                        break
+                    item = hierarchy.GetItemParent(item)
+            except Exception as e:
+                logging.warning(f"Could not read the patient data for the report: {e}")
+        return name, patient_id
+
+    def _reportDvh(self, metrics_dose_id):
+        """DVH with the zoom that the user sees, or None if Show DVH was not used for the current results."""
+        chart_node = getattr(self, '_dvh_chart_node', None)
+        if self._dvh_report is None or chart_node is None or not slicer.mrmlScene.IsNodePresent(chart_node):
+            return None
+        return {
+            "dose": self._dvh_report["dose"][1],
+            "same_dose": self._dvh_report["dose"][0] == metrics_dose_id,
+            "y_title": self._dvh_report["y_title"],
+            "curves": self._dvh_report["curves"],
+            "x_range": tuple(chart_node.GetXAxisRange()),
+            "y_range": tuple(chart_node.GetYAxisRange()),
+        }
 
 
 # ==========================================================
@@ -4802,6 +4714,450 @@ class _DvhWheelZoomFilter(qt.QObject):
         return False
 
 
+class _ClinicalReport:
+    """Draws the clinical report on A4 pages.
+
+    The content is first laid out as a list of drawing operations per page, so that rows are never split
+    between pages, table headers are repeated and the footer knows the number of pages.
+    All coordinates are integers in hundredths of a millimeter."""
+
+    PAGE_WIDTH, PAGE_HEIGHT = 21000, 29700
+    LEFT, WIDTH = 1500, 18000
+    TOP, BOTTOM = 1500, 27000  # Limits of the content; the footer goes below
+    CELL_MARGIN = 150
+    LINE_SPACING = 1.25
+
+    DARK, TEXT, GRAY = "#2c3e50", "#333333", "#6b7780"
+    ACCENT, TUMOR = "#2471a3", "#b9500a"
+    LINE, STRIPE, GROUP = "#cfd6dc", "#f6f8fa", "#e3edf5"
+
+    DISCLAIMER = (
+        "DISCLAIMER: For research and educational purposes only. Not cleared for clinical use by any regulatory "
+        "body (FDA, CE, etc.).",
+        "Voxel-based radiobiology and overlap priorities were applied during EQD2 accumulation. "
+        "Please review all EQD2 and BED summations clinically before use.",
+    )
+
+    def __init__(self, data):
+        self.data = data
+        self.pages = []
+        self.y = 0
+        self._fonts = {}
+        self._newPage()
+        self._addTitle()
+        self._addPatient()
+        self._addTreatments()
+        self._addMetrics()
+        if data["dvh"]:
+            self._addDvh(data["dvh"])
+
+    def write(self, path):
+        printer = qt.QPrinter(qt.QPrinter.HighResolution)
+        printer.setOutputFormat(qt.QPrinter.PdfFormat)
+        printer.setOutputFileName(path)
+        printer.setPageSize(qt.QPageSize(qt.QPageSize.A4))
+        printer.setFullPage(True)
+        painter = qt.QPainter()
+        if not painter.begin(printer):
+            raise RuntimeError(f"Cannot write {path}\nIf the file is open in a PDF viewer, close it and try again.")
+        try:
+            painter.setWindow(0, 0, self.PAGE_WIDTH, self.PAGE_HEIGHT)
+            for index, operations in enumerate(self.pages):
+                if index > 0:
+                    printer.newPage()
+                for operation in operations:
+                    operation(painter)
+                self._paintFooter(painter, index + 1)
+        finally:
+            painter.end()
+
+    # ---------------------------------------- Basic drawing ----------------------------------------
+    def _font(self, points, bold=False):
+        """Font and metrics. The size is set in page units, so it does not depend on the printer resolution."""
+        key = (points, bold)
+        if key not in self._fonts:
+            font = qt.QFont("Arial")
+            font.setPixelSize(int(round(points * 2540 / 72.0)))
+            font.setBold(bold)
+            self._fonts[key] = (font, qt.QFontMetrics(font))
+        return self._fonts[key]
+
+    def _textWidth(self, text, points, bold=False):
+        return self._font(points, bold)[1].horizontalAdvance(text)
+
+    def _lineHeight(self, points):
+        return int(points * 2540 / 72.0 * self.LINE_SPACING)
+
+    def _paintText(self, painter, x, y, width, height, text, points, bold=False, color=TEXT, align="left"):
+        horizontal = {"left": qt.Qt.AlignLeft, "center": qt.Qt.AlignHCenter, "right": qt.Qt.AlignRight}[align]
+        painter.setFont(self._font(points, bold)[0])
+        painter.setPen(qt.QPen(qt.QColor(color)))
+        painter.drawText(int(x), int(y), int(width), int(height),
+                         int(horizontal) | int(qt.Qt.AlignVCenter) | int(qt.Qt.TextSingleLine), text)
+
+    @staticmethod
+    def _paintLine(painter, x0, y0, x1, y1, color, width=15):
+        pen = qt.QPen(qt.QColor(color))
+        pen.setWidth(width)
+        painter.setPen(pen)
+        painter.drawLine(int(x0), int(y0), int(x1), int(y1))
+
+    @staticmethod
+    def _paintRect(painter, x, y, width, height, color):
+        painter.fillRect(int(x), int(y), int(width), int(height), qt.QBrush(qt.QColor(color)))
+
+    def _text(self, *args, **kwargs):
+        self.pages[-1].append(lambda painter: self._paintText(painter, *args, **kwargs))
+
+    def _line(self, *args):
+        self.pages[-1].append(lambda painter: self._paintLine(painter, *args))
+
+    def _rect(self, *args):
+        self.pages[-1].append(lambda painter: self._paintRect(painter, *args))
+
+    def _wrap(self, text, width, points, bold=False):
+        """Splits the text into lines that fit in the width, preferably after a space, '_' or '-'."""
+        lines, current = [], ""
+        for part in re.findall(r"[^\s_-]*[\s_-]?", text):
+            if current and self._textWidth((current + part).rstrip(), points, bold) > width:
+                lines.append(current.rstrip())
+                current = ""
+            while self._textWidth(part.rstrip(), points, bold) > width and len(part) > 1:
+                n = len(part) - 1
+                while n > 1 and self._textWidth(part[:n], points, bold) > width:
+                    n -= 1
+                lines.append(part[:n])
+                part = part[n:]
+            current += part
+        if current.strip() or not lines:
+            lines.append(current.rstrip())
+        return lines
+
+    def _elide(self, text, width, points):
+        if self._textWidth(text, points) <= width:
+            return text
+        while len(text) > 1 and self._textWidth(text + "...", points) > width:
+            text = text[:-1]
+        return text + "..."
+
+    # ---------------------------------------- Page structure ----------------------------------------
+    def _newPage(self):
+        self.pages.append([])
+        self.y = self.TOP
+        if len(self.pages) > 1:
+            # Patient identification on every page, in case the printed sheets are separated
+            patient_id = f"  |  ID: {self.data['patient_id']}"
+            available = self.WIDTH - 6500 - self._textWidth(patient_id, 8)
+            patient = self._elide(self.data['patient_name'], available, 8) + patient_id
+            self._text(self.LEFT, self.y, 6500, 400, "RadReirradiation Clinical Report", 8, True, self.DARK)
+            self._text(self.LEFT + 6500, self.y, self.WIDTH - 6500, 400, patient, 8, False, self.GRAY, "right")
+            self._line(self.LEFT, self.y + 500, self.LEFT + self.WIDTH, self.y + 500, self.LINE)
+            self.y += 900
+
+    def _paintFooter(self, painter, page):
+        y = self.BOTTOM + 300
+        self._paintLine(painter, self.LEFT, y, self.LEFT + self.WIDTH, y, self.LINE)
+        y += 150
+        for index, line in enumerate(self.DISCLAIMER):
+            self._paintText(painter, self.LEFT, y, self.WIDTH, 320, line, 7, index == 0, self.GRAY)
+            y += 330
+        self._paintText(painter, self.LEFT, y, 14000, 320,
+                        f"Generated by RadReirradiation for 3D Slicer on {self.data['date']}", 7, False, self.GRAY)
+        self._paintText(painter, self.LEFT + 14000, y, self.WIDTH - 14000, 320,
+                        f"Page {page} of {len(self.pages)}", 7, True, self.GRAY, "right")
+
+    def _heading(self, title, needed=0):
+        """Section title. Starts a new page if the title and the needed height below do not fit."""
+        if self.y + 900 + needed > self.BOTTOM:
+            self._newPage()
+        self._text(self.LEFT, self.y, self.WIDTH, 600, title, 12, True, self.ACCENT)
+        self.y += 750
+
+    def _note(self, text, color=GRAY):
+        for line in self._wrap(text, self.WIDTH, 8):
+            self._text(self.LEFT, self.y, self.WIDTH, 380, line, 8, False, color)
+            self.y += 380
+        self.y += 100
+
+    def _table(self, columns, groups, padding=110):
+        """Table with a header that is repeated on every page.
+        columns: (title, width, align). groups: (title or None, rows); each row is a list of
+        texts or (text, bold, color) tuples."""
+        points = 9
+        line_height = self._lineHeight(points)
+        inner = [width - 2 * self.CELL_MARGIN for _, width, _ in columns]
+
+        def layout(row, bold=False, color=self.TEXT):
+            cells = [cell if isinstance(cell, tuple) else (cell, bold, color) for cell in row]
+            wrapped = [self._wrap(cell[0], width, points, cell[1]) for cell, width in zip(cells, inner)]
+            return cells, wrapped, max(len(lines) for lines in wrapped) * line_height + 2 * padding
+
+        def draw(laid_out, background=None):
+            cells, wrapped, height = laid_out
+            if background:
+                self._rect(self.LEFT, self.y, self.WIDTH, height, background)
+            x = self.LEFT
+            for (_, width, align), (_, bold, color), lines in zip(columns, cells, wrapped):
+                y = self.y + (height - len(lines) * line_height) // 2
+                for line in lines:
+                    self._text(x + self.CELL_MARGIN, y, width - 2 * self.CELL_MARGIN, line_height, line, points,
+                               bold, color, align)
+                    y += line_height
+                x += width
+            self.y += height
+            self._line(self.LEFT, self.y, self.LEFT + self.WIDTH, self.y, self.LINE)
+
+        header = layout([title for title, _, _ in columns], True, "#ffffff")
+
+        def draw_group(title):
+            height = line_height + 2 * padding
+            self._rect(self.LEFT, self.y, self.WIDTH, height, self.GROUP)
+            self._text(self.LEFT + self.CELL_MARGIN, self.y, self.WIDTH - 2 * self.CELL_MARGIN, height, title, points,
+                       True, self.DARK)
+            self.y += height
+
+        draw(header, self.DARK)
+        for title, rows in groups:
+            for index, row in enumerate(rows):
+                laid_out = layout(row)
+                # The title of a group always stays with its first row
+                needed = laid_out[2] + (line_height + 2 * padding if title and index == 0 else 0)
+                new_page = self.y + needed > self.BOTTOM
+                if new_page:
+                    self._newPage()
+                    draw(header, self.DARK)
+                if title and (index == 0 or new_page):
+                    draw_group(title if index == 0 else f"{title} (continued)")
+                draw(laid_out, self.STRIPE if index % 2 else None)
+        self.y += 600
+
+    # ---------------------------------------- Sections ----------------------------------------
+    def _addTitle(self):
+        self._text(self.LEFT, self.y, self.WIDTH, 800, "RadReirradiation Clinical Report", 18, True, self.DARK)
+        self._text(self.LEFT, self.y + 800, self.WIDTH, 450, f"Analysis date: {self.data['date']}", 9, False, self.GRAY)
+        self._line(self.LEFT, self.y + 1400, self.LEFT + self.WIDTH, self.y + 1400, self.ACCENT, 50)
+        self.y += 1800
+
+    def _addPatient(self):
+        half = self.WIDTH // 2
+        texts = [self._wrap(self.data[key], half - 2 * self.CELL_MARGIN, 12, True)
+                 for key in ("patient_name", "patient_id")]
+        line_height = self._lineHeight(12)
+        height = 650 + max(len(lines) for lines in texts) * line_height
+        self._rect(self.LEFT, self.y, self.WIDTH, height, self.STRIPE)
+        for index, (label, lines) in enumerate(zip(("PATIENT NAME", "PATIENT ID"), texts)):
+            x = self.LEFT + index * half + self.CELL_MARGIN
+            self._text(x, self.y + 120, half, 330, label, 7, True, self.GRAY)
+            for number, line in enumerate(lines):
+                self._text(x, self.y + 470 + number * line_height, half - 2 * self.CELL_MARGIN, line_height, line,
+                           12, True, self.DARK)
+        self.y += height + 500
+
+    def _addTreatments(self):
+        data, setup = self.data, self.data["setup"]
+        label = 4600
+        value = (self.WIDTH - label) // 2
+        self._heading("1. Treatments and Registration")
+
+        def bold(text):
+            return text, True, self.TEXT
+
+        has_boost = setup["boost_a"] or setup["boost_b"]
+        rows = [
+            [bold("Treatment date"), data["date_rt1"], data["date_rt2"]],
+            [bold("Base dose" if has_boost else "Dose"), setup["dose_a"], setup["dose_b"]],
+            [bold("Base fractions" if has_boost else "Fractions"), str(setup["fx_a"]), str(setup["fx_b"])],
+        ]
+        if has_boost:
+            rows += [
+                [bold("Boost dose"), setup["boost_a"] or "None", setup["boost_b"] or "None"],
+                [bold("Boost fractions"), str(setup["fx_boost_a"]) if setup["boost_a"] else "-",
+                 str(setup["fx_boost_b"]) if setup["boost_b"] else "-"],
+            ]
+        self._table([("", label, "left"), ("RT1: Previous treatment", value, "left"),
+                     ("RT2: Current treatment", value, "left")], [(None, rows)])
+        self.y -= 600  # The general data continue the table
+
+        for index, (title, text) in enumerate((("Time between treatments", data["elapsed"]),
+                                               ("Structure set", data["rtstruct"]),
+                                               ("Registration", data["registration"]))):
+            lines = self._wrap(text, self.WIDTH - label - 2 * self.CELL_MARGIN, 9, index == 0)
+            line_height = self._lineHeight(9)
+            height = len(lines) * line_height + 220
+            if index == 0:
+                self._rect(self.LEFT, self.y, self.WIDTH, height, self.GROUP)
+            self._text(self.LEFT + self.CELL_MARGIN, self.y, label, height, title, 9, True)
+            for number, line in enumerate(lines):
+                self._text(self.LEFT + label + self.CELL_MARGIN, self.y + 110 + number * line_height,
+                           self.WIDTH - label, line_height, line, 9, index == 0)
+            self.y += height
+            self._line(self.LEFT, self.y, self.LEFT + self.WIDTH, self.y, self.LINE)
+        self.y += 600
+
+    @staticmethod
+    def _grouped(items):
+        """RT2 structures first, then RT1."""
+        groups = (("RT2: Current structures", [item for item in items if not item["previous"]]),
+                  ("RT1: Previous structures", [item for item in items if item["previous"]]))
+        return [group for group in groups if group[1]]
+
+    def _addMetrics(self):
+        self._heading("2. Cumulative EQD2 Metrics", 3000)
+        self._note(f"Dose volume: {self.data['metrics_dose']}")
+        groups = []
+        for title, structures in self._grouped(self.data["structures"]):
+            rows = []
+            # Tumor volumes first; otherwise the order of the metrics table is kept
+            for item in sorted(structures, key=lambda s: s["role"] != "Tumor"):
+                role = (item["role"], True, self.TUMOR) if item["role"] == "Tumor" else item["role"]
+                rows.append([(item["name"], True, self.TEXT), role, item["alpha_beta"], item["recovery"],
+                             item["dmax"], item["dmean"]])
+            groups.append((title, rows))
+        dmax_title = self.data["dmax_title"]
+        if "(Gy)" not in dmax_title:
+            dmax_title += " (Gy)"
+        self._table([("Structure", 6000, "left"), ("Role", 2000, "left"), ("\u03b1/\u03b2 (Gy)", 2100, "center"),
+                     ("Recovery", 2100, "center"), (dmax_title, 3400, "right"), ("DMean (Gy)", 2400, "right")],
+                    groups, padding=80)
+
+    # ---------------------------------------- DVH ----------------------------------------
+    @staticmethod
+    def _ticks(start, end, target=8):
+        """Round tick values inside [start, end] and the number of decimals that they need."""
+        import math
+        raw = (end - start) / float(target)
+        magnitude = 10.0 ** math.floor(math.log10(raw))
+        step = next(m * magnitude for m in (1, 2, 5, 10) if m * magnitude >= raw * 0.999)
+        first, last = math.ceil(start / step - 1e-6), math.floor(end / step + 1e-6)
+        return [n * step for n in range(first, last + 1)], max(0, -int(math.floor(math.log10(step) + 1e-9)))
+
+    @staticmethod
+    def _printColor(color):
+        """Darkens very light colors, which would not be visible on white paper."""
+        luminance = 0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2]
+        factor = 0.75 / luminance if luminance > 0.75 else 1.0
+        return qt.QColor(*[int(round(min(1.0, c * factor) * 255)) for c in color])
+
+    def _curvePen(self, curve):
+        """Same convention as the contours and the DVH view: RT1 dashed, RT2 solid."""
+        pen = qt.QPen(self._printColor(curve["color"]))
+        pen.setWidth(35)
+        pen.setCapStyle(qt.Qt.FlatCap)
+        pen.setStyle(qt.Qt.DashLine if curve["previous"] else qt.Qt.SolidLine)
+        return pen
+
+    def _addDvh(self, dvh):
+        gap, sample = 200, 900
+        row_height = 440
+        longest = max(self._textWidth(curve["name"], 8) for curve in dvh["curves"])
+        # As many legend columns as the longest name allows
+        n_columns = next((n for n in (4, 3, 2) if self.WIDTH // n - sample - 2 * gap >= longest), 1)
+        column_width = self.WIDTH // n_columns
+        groups = self._grouped(dvh["curves"])
+        legend_height = sum(550 + row_height * -(-len(curves) // n_columns) for _, curves in groups)
+
+        plot_height = 10000
+        x_axis_height = 1300
+        self._heading("3. Dose Volume Histogram (DVH)", 1300 + plot_height + x_axis_height + min(legend_height, 10000))
+        note = f"Dose volume: {dvh['dose']}. Axis ranges as shown in the DVH view."
+        if any(len(curve["bins"]) and curve["bins"][-1] > dvh["x_range"][1] for curve in dvh["curves"]):
+            note += " Some curves continue beyond the dose range shown."
+        self._note(note)
+        if not dvh["same_dose"]:
+            self._note("WARNING: the DVH and the metrics table were calculated from different dose volumes.", "#c0392b")
+
+        left, width = self.LEFT + 1500, self.WIDTH - 1700
+        top = self.y
+        self.pages[-1].append(lambda painter: self._paintPlot(painter, dvh, left, top, width, plot_height))
+        self.y += plot_height + x_axis_height
+
+        for title, curves in groups:
+            if self.y + 550 + row_height > self.BOTTOM:
+                self._newPage()
+            style = "dashed" if curves[0]["previous"] else "solid"
+            self._text(self.LEFT, self.y, self.WIDTH, 450, f"{title} ({style} lines)", 8, True, self.DARK)
+            self.y += 500
+            for index, curve in enumerate(curves):
+                column = index % n_columns
+                if column == 0 and index > 0:
+                    self.y += row_height
+                if column == 0 and self.y + row_height > self.BOTTOM:
+                    self._newPage()
+                x = self.LEFT + column * column_width
+                self.pages[-1].append(lambda painter, x=x, y=self.y + row_height // 2, curve=curve:
+                                      self._paintLegendSample(painter, x, y, sample, curve))
+                available = column_width - sample - 2 * gap
+                self._text(x + sample + gap, self.y, column_width - sample - gap, row_height,
+                           self._elide(curve["name"], available, 8), 8)
+            self.y += row_height + 50
+
+    def _paintLegendSample(self, painter, x, y, width, curve):
+        pen = self._curvePen(curve)
+        pen.setWidth(60)  # Thicker than the curve, so its color is easy to tell on screen
+        painter.setPen(pen)
+        painter.drawLine(int(x), int(y), int(x + width), int(y))
+
+    def _paintPlot(self, painter, dvh, left, top, width, height):
+        (x0, x1), (y0, y1) = dvh["x_range"], dvh["y_range"]
+        bottom = top + height
+
+        def to_x(dose):
+            return left + (dose - x0) / (x1 - x0) * width
+
+        def to_y(volume):
+            return bottom - (volume - y0) / (y1 - y0) * height
+
+        ticks, decimals = self._ticks(x0, x1, 10)
+        for tick in ticks:
+            x = to_x(tick)
+            self._paintLine(painter, x, top, x, bottom, "#e4e8eb", 10)
+            self._paintText(painter, x - 1000, bottom + 80, 2000, 400, f"{tick:.{decimals}f}", 8, align="center")
+        ticks, decimals = self._ticks(y0, y1, 10)
+        for tick in ticks:
+            y = to_y(tick)
+            self._paintLine(painter, left, y, left + width, y, "#e4e8eb", 10)
+            self._paintText(painter, left - 1100, y - 200, 1000, 400, f"{tick:.{decimals}f}", 8, align="right")
+
+        self._paintText(painter, left, bottom + 520, width, 450, "Dose EQD2 (Gy)", 9, True, align="center")
+        painter.save()
+        painter.translate(self.LEFT, bottom)
+        painter.rotate(-90)
+        self._paintText(painter, 0, 0, height, 400, dvh["y_title"], 9, True, align="center")
+        painter.restore()
+
+        painter.save()
+        painter.setClipRect(int(left), int(top), int(width), int(height))
+        for curve in dvh["curves"]:
+            points = self._visiblePoints([to_x(float(d)) for d in curve["bins"]],
+                                         [to_y(float(v)) for v in curve["vols"]], left, left + width)
+            if len(points) < 2:
+                continue
+            path = qt.QPainterPath()
+            path.moveTo(*points[0])
+            for point in points[1:]:
+                path.lineTo(*point)
+            painter.setPen(self._curvePen(curve))
+            painter.drawPath(path)
+        painter.restore()
+
+        for x_a, y_a, x_b, y_b in ((left, top, left, bottom), (left, bottom, left + width, bottom)):
+            self._paintLine(painter, x_a, y_a, x_b, y_b, self.TEXT, 25)
+
+    @staticmethod
+    def _visiblePoints(xs, ys, left, right, tolerance=5):
+        """Points of the curve inside the dose range (plus one on each side), without those closer than
+        0.05 mm to the previous one, which only make the file larger."""
+        first = max(0, sum(1 for x in xs if x < left) - 1)
+        last = min(len(xs), sum(1 for x in xs if x <= right) + 1)
+        points = []
+        for index in range(first, last):
+            x, y = xs[index], ys[index]
+            if (not points or index == last - 1 or abs(x - points[-1][0]) > tolerance
+                    or abs(y - points[-1][1]) > tolerance):
+                points.append((x, y))
+        return points
+
+
 # ==========================================================
 # 4. PRUEBAS AUTOMATIZADAS
 # ==========================================================
@@ -4812,6 +5168,40 @@ class RadReirradiationTest(ScriptedLoadableModuleTest):
     def runTest(self):
         self.setUp()
         self.test_filteredStructureSet()
+        self.test_clinicalReport()
+
+    def test_clinicalReport(self):
+        """The PDF report is written with many structures, with and without the DVH."""
+        import shutil
+        import tempfile
+
+        names = [f"Structure {i}" for i in range(20)] + [f"Structure {i}_PREV" for i in range(20)]
+        data = {
+            "date": "January 01, 2026 - 12:00:00", "patient_name": "Test Patient", "patient_id": "0000",
+            "date_rt1": "2024-01-01", "date_rt2": "2025-01-01", "elapsed": "12 months (366 days)",
+            "rtstruct": "RTSTRUCT", "registration": "Native DICOM Coordinates", "metrics_dose": "EQD2",
+            "dmax_title": "DMax 0.03cc",
+            "setup": {"dose_a": "Dose 1", "dose_b": "Dose 2", "fx_a": 25, "fx_b": 5,
+                      "boost_a": "Boost 1", "fx_boost_a": 5, "boost_b": None, "fx_boost_b": 0},
+            "structures": [{"name": name, "previous": name.endswith("_PREV"), "role": "OAR", "alpha_beta": "3.0",
+                            "recovery": "0 %", "dmax": "50.00", "dmean": "20.00"} for name in names],
+            "dvh": None,
+        }
+        dvh = {
+            "dose": "EQD2", "same_dose": True, "y_title": "Relative Volume (%)",
+            "x_range": (0.0, 60.0), "y_range": (0.0, 105.0),
+            "curves": [{"name": name, "color": (1.0, 1.0, 0.0), "previous": name.endswith("_PREV"),
+                        "bins": [0.0, 20.0 + i, 50.0], "vols": [100.0, 50.0, 0.0]} for i, name in enumerate(names)],
+        }
+        folder = tempfile.mkdtemp()
+        try:
+            for index, dvh_data in enumerate((None, dvh)):
+                path = os.path.join(folder, f"report{index}.pdf")
+                _ClinicalReport(dict(data, dvh=dvh_data)).write(path)
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(4), b"%PDF")
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
 
     def test_filteredStructureSet(self):
         """The filtered RTSTRUCT keeps only the chosen ROIs, with identical contours, and leaves the source intact."""
