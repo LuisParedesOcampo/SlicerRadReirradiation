@@ -32,7 +32,7 @@ Version 3.0 represents a massive structural and clinical refactoring, upgrading 
 
 ## ✨ Key Features
 
-- **Hybrid Image Registration:** Choose between fully automatic Rigid, Affine, and Deformable (B-Spline) registration workflows (powered by BRAINSFit) or highly precise Manual Alignment with 6 Degrees of Freedom (Translational & Rotational).
+- **Hybrid Image Registration:** Choose between fully automatic Rigid, Affine, and Deformable registration workflows (multi-resolution, with an optional Region of Interest) or highly precise Manual Alignment with 6 Degrees of Freedom (Translational & Rotational).
 - **Auto-Resampling Dose Engine:** Automatically resamples the moving dose grids (both Base and Boost plans) to perfectly match the reference geometry, preventing matrix dimension errors.
 - **Absolute & Relative DVH:** Toggle between Relative Volume (%) and Absolute Volume (cc) directly on the generated Dose-Volume Histogram.
 - **"Eclipse-Style" Dose Wash:** Custom color map (Dark Blue to Red) over the native CT, with interactive range, opacity and presets (Auto, % of Rx, Brachy).
@@ -224,13 +224,23 @@ Structures loaded with **Fast Load** stay visible, and the previous (RT1) ones m
 Use the translational sliders (Right/Left, Ant/Post, Sup/Inf) to manually fine-tune the alignment. Once the initial pre-alignment is set, you have two paths to finalize the registration:
 
 **Path A: Auto-Registration (Recommended)**
-Let the built-in BRAINSFit engine lock the previous CT onto the current anatomy. The module includes two checkable options to improve the algorithmic results:
+Let the built-in multi-resolution engine lock the previous CT onto the current anatomy. The couch is ignored. The starting position depends on the sliders:
+
+* **Sliders not moved after Auto-Center CTs:** the module looks for the best initial position by itself, also when both CTs cover different lengths of the patient.
+* **Sliders moved:** the registration starts from your manual alignment. Use this when the automatic result locks onto the wrong vertebra.
+
+The following options are available:
+
+**Limit Registration to a Region of Interest (ROI):** Shows a box on the current CT that you can move and resize with its handles in the slice views. The rigid registration is refined using only the anatomy inside the box, so that the area of the re-irradiation is matched even if the rest of the patient is in a different position. Include enough bone for a reliable match. **Fit Box to Visible RT2 Structures** places the box around the visible RT2 structures (e.g. only the PTV) plus the margin. With the deformable option, only the anatomy in the box is deformed; the deformation fades out smoothly around it.
+
+**Registration Quality:** *Standard* is recommended for every computer. *Fast* is useful for previews or old computers and *High* for powerful workstations. The result depends on this option and not on the computer: a slower computer only takes longer.
 
 **Enable Affine Transform:** Performs a linear transformation (translation, rotation, scaling, and shearing).
 
-**Enable Deformable (B-Spline) Registration:** Performs a non-linear transformation that adapts to anatomical changes between the two scans (e.g., weight loss or tumor shrinkage).
+**Enable Deformable Registration:** Performs a non-linear transformation (symmetric demons) that adapts to anatomical changes between the two scans (e.g., weight loss or tumor shrinkage). It matches the CT intensities, so it can improve the soft tissue while matching the bones slightly worse than the rigid registration with ROI. The module stops if the result folds tissue.
       
-* ⚠️ Warning: Please note that checking those options (Affine/Deformable), is computationally intensive. It may take several minutes to complete depending on your computer's hardware specifications, if you want a quick registration, do not click either of the two options.
+* The registration can be cancelled at any time. When it finishes, a message shows the similarity of both CTs (0 to 1) and, for the deformable registration, the maximum displacement and the local volume change (Jacobian).
+* ⚠️ Warning: These values do not replace the visual check of the fusion. Be especially careful with the dose accumulated after a deformable registration.
 
 **Path B: Advanced Manual Registration (6-DOF)**
 If the automatic registration algorithms do not yield favorable results, or if you prefer full control over the fusion, you can perform a purely manual registration. Check the Use Manual Alignment Only (Disable Auto-Registration) box. Check Advanced: Enable Rotation to unlock the Pitch, Roll, and Yaw sliders. Manually align the images using the full 6 Degrees of Freedom (6-DOF). If you already ran a registration, click **Auto-Center CTs** first; otherwise the module stops, because the dose would not be aligned.
