@@ -285,7 +285,7 @@ Check the number of delivered/planned fractions for both the Base and Boost plan
 - **DVH:** Click **Show DVH** to plot interactive Dose-Volume Histograms (toggle between relative % and absolute cc). As with the contours, RT1 (previous) curves are dashed and RT2 (current) curves are solid. Use **Clinical Zoom** / **Full Dose Range** and the *DVH Legend* option to adjust the view.
 - **Export:** 
   - **Export EQD2 to DICOM:** Packages the accumulated dose into a standard RTDOSE file (with a shadow RTPLAN) for direct TPS import.
-  - **Export Clinical Report (PDF):** Generates a print-ready document containing patient metadata, elapsed time, biological configuration, and metric results for legal traceability.
+  - **Export Clinical Report (PDF):** Generates a print-ready document containing patient metadata, elapsed time, biological configuration, and metric results for legal traceability. If **Show DVH** was used, the DVH is included too.
 
 
 **Configurable DMax and Metrics Table:**
@@ -314,6 +314,10 @@ Once your metrics and DVH are generated and clinically validated, you can secure
 **Export EQD2 to DICOM:** Click the green button to package the accumulated EQD2 dose for direct import into your TPS (e.g., Varian Eclipse, Monaco). The module utilizes "Silent DICOM Tracking" to trace original metadata, generates a compatible "shadow" RTPLAN, and bundles the active RTSTRUCT. This ensures seamless import compatibility and bypasses standard TPS dose-lock restrictions.
 
 **Export Clinical Report (PDF):** Click the red button to generate a native, print-ready PDF document. This feature automatically traverses the DICOM hierarchy to extract patient metadata (Name, ID) and compiles a comprehensive document logging all registration parameters, biological roles, tissue recovery settings, and the final dosimetric metrics (DMax, DMean) for your legal and medical traceability.
+
+- **Metrics table:** Structures are grouped into RT2 (current) and RT1 (previous), with tumor volumes first. The header is repeated on every page and rows are never split between pages.
+- **DVH:** Included when **Show DVH** was clicked for the current results, with the zoom shown in the DVH view (use **Clinical Zoom** or **Full Dose Range** before exporting). RT1 curves are dashed and RT2 curves are solid.
+- **Traceability:** α/β, recovery and fractions are those used to calculate the EQD2, even if the controls were edited afterwards. Every page shows the patient name and ID, and the footer contains the disclaimer and the page number.
 
 
 ## Disclaimer ⚠️
