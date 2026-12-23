@@ -316,6 +316,7 @@ Once your metrics and DVH are generated and clinically validated, you can secure
 **Export Clinical Report (PDF):** Click the red button to generate a native, print-ready PDF document. This feature automatically traverses the DICOM hierarchy to extract patient metadata (Name, ID) and compiles a comprehensive document logging all registration parameters, biological roles, tissue recovery settings, and the final dosimetric metrics (DMax, DMean) for your legal and medical traceability.
 
 - **Metrics table:** Structures are grouped into RT2 (current) and RT1 (previous), with tumor volumes first. The header is repeated on every page and rows are never split between pages.
+- **Always complete:** The metrics table is always in the report. If only **Show DVH** was clicked, the table is calculated on export from the same dose, with the current *DMax Volume Constraint*.
 - **DVH:** Included when **Show DVH** was clicked for the current results, with the zoom shown in the DVH view (use **Clinical Zoom** or **Full Dose Range** before exporting). RT1 curves are dashed and RT2 curves are solid.
 - **Traceability:** α/β, recovery and fractions are those used to calculate the EQD2, even if the controls were edited afterwards. Every page shows the patient name and ID, and the footer contains the disclaimer and the page number.
 

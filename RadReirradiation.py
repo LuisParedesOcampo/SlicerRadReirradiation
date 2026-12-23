@@ -2196,7 +2196,6 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         """Calcula métricas forzando la actualización de los datos de dosis visibles (Soporta Dxcc)"""
         if self._blockedByPendingAlignment():
             return
-        import numpy as np
 
         # Identificar el volumen activo en el visor rojo
         layoutManager = slicer.app.layoutManager()
@@ -2210,7 +2209,11 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                 "There is no active volume in the foreground layer. Make sure you have the dose map selected.")
             return
 
-        eqd2_dose_node = slicer.mrmlScene.GetNodeByID(foreground_id)
+        self._calculateMetrics(slicer.mrmlScene.GetNodeByID(foreground_id))
+
+    def _calculateMetrics(self, eqd2_dose_node):
+        """Fills the metrics table with the DMax and DMean of the visible structures in the given dose."""
+        import numpy as np
 
         slicer.util.showStatusMessage(f"Calculating about: {eqd2_dose_node.GetName()}...")
         slicer.app.processEvents()
@@ -2540,6 +2543,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             "curves": [{key: c[key] for key in ("name", "color", "previous", "bins", "vols")}
                        for c in curvas_a_dibujar],
         }
+        self.exportPdfButton.enabled = True  # The metrics table is calculated on export if it is missing
         self.addObserver(plotChartNode, vtk.vtkCommand.ModifiedEvent, self._onDvhChartModified)
 
         self.applyDvhLegendStyle()
@@ -3271,6 +3275,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         """Collects the data of the analysis and writes the clinical report as a PDF."""
         import datetime
 
+        if not self._ensureReportMetrics():
+            return
         now = datetime.datetime.now()
         default_name = f"RadReirradiation_Report_{now.strftime('%Y%m%d_%H%M%S')}.pdf"
         save_path = qt.QFileDialog.getSaveFileName(None, "Save Clinical Report", default_name, "PDF Files (*.pdf)")
@@ -3289,6 +3295,23 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             return
         slicer.util.showStatusMessage("Report successfully saved!")
         qt.QMessageBox.information(None, "Success", f"Clinical report saved successfully at:\n\n{save_path}")
+
+    def _ensureReportMetrics(self):
+        """The report always contains the metrics table. If it was not calculated, it is calculated now
+        from the same dose as the DVH. Returns False if there is nothing to report."""
+        if self.metrics_table.rowCount > 0:
+            return True
+        if self._blockedByPendingAlignment():
+            return False
+        dose_node = slicer.mrmlScene.GetNodeByID(self._dvh_report["dose"][0]) if self._dvh_report else None
+        if dose_node is not None:
+            self._calculateMetrics(dose_node)
+        if self.metrics_table.rowCount == 0:
+            slicer.util.warningDisplay(
+                "There are no metrics to report. Make sure that the structures are visible and click "
+                "'Calculate Metrics EQD2'.", windowTitle="Clinical Report")
+            return False
+        return True
 
     def _collectReportData(self):
         """Everything that the PDF report shows, as plain Python data."""
