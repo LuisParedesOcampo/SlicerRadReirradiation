@@ -708,7 +708,7 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.cw_legend_font_spinbox = qt.QSpinBox()
         self.cw_legend_font_spinbox.setRange(20, 150)
         self.cw_legend_font_spinbox.setSingleStep(5)
-        self.cw_legend_font_spinbox.setValue(35)
+        self.cw_legend_font_spinbox.setValue(50)
         self.cw_legend_font_spinbox.setSuffix(" %")
         self.cw_legend_font_spinbox.setToolTip(
             "Size of the 'Dose EQD2 (Gy)' legend (bar and text) relative to Slicer's default.")
@@ -4392,8 +4392,8 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
             color_legend = slicer.modules.colors.logic().AddDefaultColorLegendDisplayNode(eqd2_node)
             color_legend.SetTitleText("Dose EQD2 (Gy)")
             # Leyenda más discreta: Slicer ajusta la letra al tamaño de la barra,
-            # así que se reduce la leyenda al 35% del tamaño estándar (0.15 x 0.5 de la vista)
-            color_legend.SetSize(0.15 * 0.35, 0.5 * 0.35)
+            # así que se reduce la leyenda al 50% del tamaño estándar (0.15 x 0.5 de la vista)
+            color_legend.SetSize(0.15 * 0.5, 0.5 * 0.5)
         except Exception as e:
             pass
 
