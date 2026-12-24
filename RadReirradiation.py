@@ -2281,6 +2281,12 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         if curr_node and hasattr(self, 'rtstruct_selector'):
             self.rtstruct_selector.setCurrentNode(curr_node)
 
+    @staticmethod
+    def _defaultRole(structure_name):
+        """Initial role in the biological table: Tumor if the name contains CTV, GTV or PTV (any case), else OAR."""
+        upper = structure_name.upper()
+        return "Tumor" if any(target in upper for target in ("CTV", "GTV", "PTV")) else "OAR"
+
     def onLoadStructuresForBiology(self):
         self.resetResultsDisplay()
 
@@ -2346,6 +2352,10 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                                        lambda text, r_combo=role_combo, p_combo=priority_combo,
                                               ab_spin=alpha_beta_spinbox, rec_spin=recovery_spinbox:
                                        self.onRoleStyleUpdate(text, r_combo, p_combo, ab_spin, rec_spin))
+
+                    # Rol inicial según el nombre. Va después de la conexión para que también se apliquen
+                    # alfa/beta, recuperación y estilos; el usuario puede cambiarlo después
+                    role_combo.setCurrentText(self._defaultRole(segment_name))
                     row += 1
 
         if row > 0:
