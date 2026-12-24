@@ -700,6 +700,25 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         presetsLayout.addWidget(self.cw_brachy_button)
         colorwashFormLayout.addRow("Presets: ", presetsLayout)
 
+        # Leyenda de color en las vistas: visibilidad y tamaño de letra
+        self.cw_legend_checkbox = qt.QCheckBox("Show")
+        self.cw_legend_checkbox.checked = True
+        # Slicer ajusta la letra de la leyenda al tamaño de la barra (ignora el tamaño de fuente),
+        # así que el texto se reduce achicando la leyenda: 100% = tamaño estándar de Slicer.
+        self.cw_legend_font_spinbox = qt.QSpinBox()
+        self.cw_legend_font_spinbox.setRange(20, 150)
+        self.cw_legend_font_spinbox.setSingleStep(5)
+        self.cw_legend_font_spinbox.setValue(70)
+        self.cw_legend_font_spinbox.setSuffix(" %")
+        self.cw_legend_font_spinbox.setToolTip(
+            "Size of the 'Dose EQD2 (Gy)' legend (bar and text) relative to Slicer's default.")
+        legendLayout = qt.QHBoxLayout()
+        legendLayout.addWidget(self.cw_legend_checkbox)
+        legendLayout.addWidget(qt.QLabel("Size:"))
+        legendLayout.addWidget(self.cw_legend_font_spinbox)
+        legendLayout.addStretch(1)
+        colorwashFormLayout.addRow("Legend: ", legendLayout)
+
         colorwashGroupBox.enabled = False  # Se habilita cuando existe el EQD2 sumado
 
         self.cw_range_widget.connect('valuesChanged(double,double)', self.onColorwashChanged)
@@ -708,6 +727,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.cw_auto_button.connect('clicked(bool)', self.onColorwashPresetAuto)
         self.cw_rx_button.connect('clicked(bool)', self.onColorwashPresetRx)
         self.cw_brachy_button.connect('clicked(bool)', self.onColorwashPresetBrachy)
+        self.cw_legend_checkbox.connect('toggled(bool)', self.applyColorwashLegendStyle)
+        self.cw_legend_font_spinbox.connect('valueChanged(int)', self.applyColorwashLegendStyle)
         self.colorwashGroupBox = colorwashGroupBox
 
         # ==========================================================
@@ -1874,6 +1895,26 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.colorwashGroupBox.enabled = True
         self.onColorwashPresetAuto()
         self.onColorwashOpacityChanged(self.cw_opacity_slider.value)
+        self.applyColorwashLegendStyle()
+
+    def applyColorwashLegendStyle(self, *args):
+        """Visibilidad y tamaño de letra de la leyenda 'Dose EQD2 (Gy)' en las vistas."""
+        if not self._hasEqd2Node():
+            return
+        try:
+            legend = slicer.modules.colors.logic().GetColorLegendDisplayNode(self.eqd2_node)
+        except Exception:
+            legend = None
+        if legend is None:
+            return
+        # vtkSlicerScalarBarActor calcula el tamaño de letra para que quepa en la barra
+        # (y el título copia ese tamaño), por eso se escala el tamaño de la leyenda.
+        # Tamaño estándar de Slicer: 15% del ancho y 50% del alto de la vista.
+        factor = self.cw_legend_font_spinbox.value / 100.0
+        wasModified = legend.StartModify()
+        legend.SetVisibility(self.cw_legend_checkbox.checked)
+        legend.SetSize(0.15 * factor, 0.5 * factor)
+        legend.EndModify(wasModified)
 
     def _setColorwashRange(self, minimo, maximo, hide_above=None):
         maximo = min(maximo, self.cw_range_widget.maximum)
@@ -2281,6 +2322,12 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         if curr_node and hasattr(self, 'rtstruct_selector'):
             self.rtstruct_selector.setCurrentNode(curr_node)
 
+    @staticmethod
+    def _defaultRole(structure_name):
+        """Initial role in the biological table: Tumor if the name contains CTV, GTV or PTV (any case), else OAR."""
+        upper = structure_name.upper()
+        return "Tumor" if any(target in upper for target in ("CTV", "GTV", "PTV")) else "OAR"
+
     def onLoadStructuresForBiology(self):
         self.resetResultsDisplay()
 
@@ -2346,6 +2393,10 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
                                        lambda text, r_combo=role_combo, p_combo=priority_combo,
                                               ab_spin=alpha_beta_spinbox, rec_spin=recovery_spinbox:
                                        self.onRoleStyleUpdate(text, r_combo, p_combo, ab_spin, rec_spin))
+
+                    # Rol inicial según el nombre. Va después de la conexión para que también se apliquen
+                    # alfa/beta, recuperación y estilos; el usuario puede cambiarlo después
+                    role_combo.setCurrentText(self._defaultRole(segment_name))
                     row += 1
 
         if row > 0:
@@ -4340,6 +4391,9 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
         try:
             color_legend = slicer.modules.colors.logic().AddDefaultColorLegendDisplayNode(eqd2_node)
             color_legend.SetTitleText("Dose EQD2 (Gy)")
+            # Leyenda más discreta: Slicer ajusta la letra al tamaño de la barra,
+            # así que se reduce la leyenda al 70% del tamaño estándar (0.15 x 0.5 de la vista)
+            color_legend.SetSize(0.15 * 0.7, 0.5 * 0.7)
         except Exception as e:
             pass
 
