@@ -700,6 +700,20 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         presetsLayout.addWidget(self.cw_brachy_button)
         colorwashFormLayout.addRow("Presets: ", presetsLayout)
 
+        # Leyenda de color en las vistas: visibilidad y tamaño de letra
+        self.cw_legend_checkbox = qt.QCheckBox("Show")
+        self.cw_legend_checkbox.checked = True
+        self.cw_legend_font_spinbox = qt.QSpinBox()
+        self.cw_legend_font_spinbox.setRange(4, 24)
+        self.cw_legend_font_spinbox.setValue(7)
+        self.cw_legend_font_spinbox.setToolTip("Font size of the 'Dose EQD2 (Gy)' legend in the slice views.")
+        legendLayout = qt.QHBoxLayout()
+        legendLayout.addWidget(self.cw_legend_checkbox)
+        legendLayout.addWidget(qt.QLabel("Font size:"))
+        legendLayout.addWidget(self.cw_legend_font_spinbox)
+        legendLayout.addStretch(1)
+        colorwashFormLayout.addRow("Legend: ", legendLayout)
+
         colorwashGroupBox.enabled = False  # Se habilita cuando existe el EQD2 sumado
 
         self.cw_range_widget.connect('valuesChanged(double,double)', self.onColorwashChanged)
@@ -708,6 +722,8 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.cw_auto_button.connect('clicked(bool)', self.onColorwashPresetAuto)
         self.cw_rx_button.connect('clicked(bool)', self.onColorwashPresetRx)
         self.cw_brachy_button.connect('clicked(bool)', self.onColorwashPresetBrachy)
+        self.cw_legend_checkbox.connect('toggled(bool)', self.applyColorwashLegendStyle)
+        self.cw_legend_font_spinbox.connect('valueChanged(int)', self.applyColorwashLegendStyle)
         self.colorwashGroupBox = colorwashGroupBox
 
         # ==========================================================
@@ -1874,6 +1890,25 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         self.colorwashGroupBox.enabled = True
         self.onColorwashPresetAuto()
         self.onColorwashOpacityChanged(self.cw_opacity_slider.value)
+        self.applyColorwashLegendStyle()
+
+    def applyColorwashLegendStyle(self, *args):
+        """Visibilidad y tamaño de letra de la leyenda 'Dose EQD2 (Gy)' en las vistas."""
+        if not self._hasEqd2Node():
+            return
+        try:
+            legend = slicer.modules.colors.logic().GetColorLegendDisplayNode(self.eqd2_node)
+        except Exception:
+            legend = None
+        if legend is None:
+            return
+        size = self.cw_legend_font_spinbox.value
+        wasModified = legend.StartModify()
+        legend.SetVisibility(self.cw_legend_checkbox.checked)
+        legend.GetTitleTextProperty().SetFontSize(size)
+        legend.GetLabelTextProperty().SetFontSize(size)
+        legend.Modified()  # Fuerza a las vistas a redibujar la leyenda con el nuevo tamaño
+        legend.EndModify(wasModified)
 
     def _setColorwashRange(self, minimo, maximo, hide_above=None):
         maximo = min(maximo, self.cw_range_widget.maximum)
@@ -4351,8 +4386,8 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
             color_legend = slicer.modules.colors.logic().AddDefaultColorLegendDisplayNode(eqd2_node)
             color_legend.SetTitleText("Dose EQD2 (Gy)")
             # Texto más discreto en las vistas (Slicer usa 12 por defecto para título y valores)
-            color_legend.GetTitleTextProperty().SetFontSize(9)
-            color_legend.GetLabelTextProperty().SetFontSize(10)
+            color_legend.GetTitleTextProperty().SetFontSize(7)
+            color_legend.GetLabelTextProperty().SetFontSize(7)
         except Exception as e:
             pass
 
