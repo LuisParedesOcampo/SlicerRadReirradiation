@@ -703,13 +703,18 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
         # Leyenda de color en las vistas: visibilidad y tamaño de letra
         self.cw_legend_checkbox = qt.QCheckBox("Show")
         self.cw_legend_checkbox.checked = True
+        # Slicer ajusta la letra de la leyenda al tamaño de la barra (ignora el tamaño de fuente),
+        # así que el texto se reduce achicando la leyenda: 100% = tamaño estándar de Slicer.
         self.cw_legend_font_spinbox = qt.QSpinBox()
-        self.cw_legend_font_spinbox.setRange(4, 24)
-        self.cw_legend_font_spinbox.setValue(7)
-        self.cw_legend_font_spinbox.setToolTip("Font size of the 'Dose EQD2 (Gy)' legend in the slice views.")
+        self.cw_legend_font_spinbox.setRange(20, 150)
+        self.cw_legend_font_spinbox.setSingleStep(5)
+        self.cw_legend_font_spinbox.setValue(60)
+        self.cw_legend_font_spinbox.setSuffix(" %")
+        self.cw_legend_font_spinbox.setToolTip(
+            "Size of the 'Dose EQD2 (Gy)' legend (bar and text) relative to Slicer's default.")
         legendLayout = qt.QHBoxLayout()
         legendLayout.addWidget(self.cw_legend_checkbox)
-        legendLayout.addWidget(qt.QLabel("Font size:"))
+        legendLayout.addWidget(qt.QLabel("Size:"))
         legendLayout.addWidget(self.cw_legend_font_spinbox)
         legendLayout.addStretch(1)
         colorwashFormLayout.addRow("Legend: ", legendLayout)
@@ -1902,12 +1907,13 @@ class RadReirradiationWidget(ScriptedLoadableModuleWidget, VTKObservationMixin):
             legend = None
         if legend is None:
             return
-        size = self.cw_legend_font_spinbox.value
+        # vtkSlicerScalarBarActor calcula el tamaño de letra para que quepa en la barra
+        # (y el título copia ese tamaño), por eso se escala el tamaño de la leyenda.
+        # Tamaño estándar de Slicer: 15% del ancho y 50% del alto de la vista.
+        factor = self.cw_legend_font_spinbox.value / 100.0
         wasModified = legend.StartModify()
         legend.SetVisibility(self.cw_legend_checkbox.checked)
-        legend.GetTitleTextProperty().SetFontSize(size)
-        legend.GetLabelTextProperty().SetFontSize(size)
-        legend.Modified()  # Fuerza a las vistas a redibujar la leyenda con el nuevo tamaño
+        legend.SetSize(0.15 * factor, 0.5 * factor)
         legend.EndModify(wasModified)
 
     def _setColorwashRange(self, minimo, maximo, hide_above=None):
@@ -4385,9 +4391,9 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
         try:
             color_legend = slicer.modules.colors.logic().AddDefaultColorLegendDisplayNode(eqd2_node)
             color_legend.SetTitleText("Dose EQD2 (Gy)")
-            # Texto más discreto en las vistas (Slicer usa 12 por defecto para título y valores)
-            color_legend.GetTitleTextProperty().SetFontSize(7)
-            color_legend.GetLabelTextProperty().SetFontSize(7)
+            # Leyenda más discreta: Slicer ajusta la letra al tamaño de la barra,
+            # así que se reduce la leyenda al 60% del tamaño estándar (0.15 x 0.5 de la vista)
+            color_legend.SetSize(0.15 * 0.6, 0.5 * 0.6)
         except Exception as e:
             pass
 
