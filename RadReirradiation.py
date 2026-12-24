@@ -4340,6 +4340,9 @@ class RadReirradiationLogic(ScriptedLoadableModuleLogic):
         try:
             color_legend = slicer.modules.colors.logic().AddDefaultColorLegendDisplayNode(eqd2_node)
             color_legend.SetTitleText("Dose EQD2 (Gy)")
+            # Texto más discreto en las vistas (Slicer usa 12 por defecto para título y valores)
+            color_legend.GetTitleTextProperty().SetFontSize(9)
+            color_legend.GetLabelTextProperty().SetFontSize(10)
         except Exception as e:
             pass
 
