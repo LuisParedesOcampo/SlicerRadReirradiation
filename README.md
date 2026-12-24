@@ -272,7 +272,7 @@ In the slice views, **RT1 (Previous) structures are drawn with dashed contours**
 
 Click **Generate / Update Biological Roles Table**.
 For every visible structure, you must configure:
-- **Role & Priority (Tumor vs. OAR):** Dictates how overlapping voxels between targets and healthy tissues are mathematically resolved.
+- **Role & Priority (Tumor vs. OAR):** Dictates how overlapping voxels between targets and healthy tissues are mathematically resolved. Structures whose name contains CTV, GTV or PTV (upper or lower case) start as Tumor (α/β = 10 Gy, recovery 0%) and all the others as OAR (α/β = 3 Gy). Always review the assigned roles: names such as `Liver-GTV` also start as Tumor and must be changed to OAR by hand. Generating the table again restores these initial values.
 - **Alpha/Beta (α/β) Ratio:** Specify the exact ratio for each structure.
 - **Recovery %:** Apply a time-discount factor (0% to 100%) for healthy tissues based on the elapsed time between treatments.
 - **Overlap Priority:** In clinical scenarios where a Target volume and an OAR overlap, you must dictate how those intersecting voxels are mathematically treated. You can choose whether the intersection behaves strictly as an OAR (conservative approach, prioritizing healthy tissue constraints) or as a Tumor (prioritizing target dose accumulation).
