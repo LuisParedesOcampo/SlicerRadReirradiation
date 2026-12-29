@@ -39,6 +39,23 @@ Version 3.0 represents a massive structural and clinical refactoring, upgrading 
 - **Brachytherapy-Ready DVH:** Bounded zoom, legend outside the plot, clinical zoom and hover tooltips, robust to near-source hot spots.
 - **Automated TPS DICOM Export (Eclipse Ready):** Export your accumulated EQD2 dose directly back to commercial TPS environments. The algorithm traces the original DICOM metadata, generates a "shadow" RTPLAN, and bundles the original RTSTRUCT to ensure 100% compatibility upon import.
 
+## 🌐 Companion Web Tool: RadComp
+
+**[RadComp](https://radcomp.reirradiation.workers.dev/)** is the sister project of RadReirradiation: a free online calculator for **point-dose** calculations. It runs in the browser and needs no installation or DICOM files.
+
+- **BED and EQD2:** Converts physical dose with the LQ model, with an optional LQL model for high doses per fraction (SBRT/SRS).
+- **Schedule comparison:** Compares different fractionation schedules.
+- **Cumulative re-irradiation dose:** Adds 2 to 6 courses for an organ at risk, with an optional recovery percentage for each previous course, and compares the result with published limits.
+
+| | RadComp (web) | RadReirradiation (3D Slicer) |
+|---|---|---|
+| **Input** | Total dose and number of fractions, typed in (for re-irradiation, the dose received by the organ at risk, not the prescription) | DICOM CT, RTSTRUCT, RTDOSE and RTPLAN |
+| **Dose summation** | Point dose (peak-to-peak: assumes that the maximum doses coincide) | Voxel by voxel, after rigid or deformable registration |
+| **Results** | BED, EQD2 and comparison with published limits | EQD2 dose map, DVH, metrics, PDF report and DICOM export |
+| **Typical use** | Quick estimate before planning, or a quick check of a point dose | Full 3D analysis of the accumulated dose |
+
+RadComp does not replace DVH analysis or voxel-level dose accumulation. Like this module, it is for educational and research use only.
+
 ## 📚 Scientific Foundation and References
 The development of RadReirradiation is based on international standards for reporting and accumulating biological doses.
 
@@ -337,4 +354,4 @@ The user assumes all responsibility for the interpretation and clinical applicat
 
 **Autor:** Luis Paredes, Clinical Medical Physicist (Cali, Colombia), [www.linkedin.com/in/lfparedes1].
 
-**Web version:** [radcomp.streamlit.app](https://radcomp.streamlit.app)
+**Companion web calculator:** [RadComp](https://radcomp.reirradiation.workers.dev/)

@@ -25,8 +25,8 @@ class RadReirradiation(ScriptedLoadableModule):
                 <p><b>Step-by-step tutorial on GitHub:</b><br>
                 <a href="https://github.com/LuisParedesOcampo/SlicerRadReirradiation">View Documentation & Guide</a></p>
 
-                <p><b>Web Version:</b><br>
-                Visit our online re-irradiation calculator at <a href="https://radcomp.streamlit.app">RadComp.streamlit.app</a>.</p>
+                <p><b>Companion web calculator (RadComp):</b><br>
+                For quick point-dose calculations (BED, EQD2 and cumulative re-irradiation dose), visit <a href="https://radcomp.reirradiation.workers.dev/">RadComp</a>.</p>
                 """
         self.parent.acknowledgementText = """
                 <p>Developed for the Medical Physics community.</p>
